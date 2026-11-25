@@ -32,7 +32,8 @@ export const audienceOperations = (operations: TableOperations, tokens: Transact
     ...membershipOperations(primitives),
     ...addressReads(primitives),
     ...addressWrites(primitives),
-    ...optOutWrites(primitives),
+    // The opt-out from all marketing is the unsubscribe page's alone (ADR-0048).
+    optOut: optOutWrites(primitives).optOut,
     ...subscriptionOperations(primitives),
   } as const;
 };

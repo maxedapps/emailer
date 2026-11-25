@@ -6,6 +6,7 @@ import { compileCopy, contactValues } from "../sending/Templates.ts";
 import { chooseVariant, matchesAttributes } from "../sending/Variants.ts";
 import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
+import { scopeOf } from "../storage/Lists.ts";
 import { copyContent, placeholderUnsubscribeUrl } from "./Copies.ts";
 
 /** Members a check reads per request: one page read and one batched contact read. */
@@ -58,7 +59,14 @@ export const checkPage = Effect.fn("Checks.checkPage")(function* (
   const postal = yield* postalAddress;
 
   const campaign = yield* campaigns.getSummary(campaignId);
-  const page = yield* audience.listMembers(campaign.listId, checkPageSize, payload.cursor);
+
+  const { list, page } = yield* audience.listMembers(
+    campaign.listId,
+    checkPageSize,
+    payload.cursor,
+  );
+
+  const scope = scopeOf(list);
   const { routes } = yield* campaigns.getRoutes(campaignId);
 
   const copies = yield* Cache.make({
@@ -82,7 +90,7 @@ export const checkPage = Effect.fn("Checks.checkPage")(function* (
       continue;
     }
 
-    const status = yield* audience.addressStatus(member.email, campaign.listId);
+    const status = yield* audience.addressStatus(member.email, scope);
 
     if (status !== "mailable") {
       skipped[status] += 1;

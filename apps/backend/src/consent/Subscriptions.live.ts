@@ -6,6 +6,7 @@ import { Effect, Redacted } from "effect";
 import { describe, expect } from "vitest";
 
 import { newIdentifier, nowIso } from "../Identifiers.ts";
+import { scopeOf } from "../storage/Lists.ts";
 import { hashSecret, issueSecret } from "../Tokens.ts";
 
 import {
@@ -34,8 +35,14 @@ export const subscriptionsSuite = (test: LiveTest) => {
         const admin = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const storage = yield* liveStorage(settings.tableName);
         const runId = yield* newIdentifier;
-        const list = yield* admin.lists.create({ payload: { name: `signup-${runId}` } });
-        const other = yield* admin.lists.create({ payload: { name: `signup-other-${runId}` } });
+
+        const list = yield* admin.lists.create({
+          payload: { name: `signup-${runId}`, kind: "topic", category: "marketing" },
+        });
+
+        const other = yield* admin.lists.create({
+          payload: { name: `signup-other-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const created = yield* admin.keys.create({
           payload: {
@@ -114,7 +121,7 @@ export const subscriptionsSuite = (test: LiveTest) => {
             confirmIp: "203.0.113.8",
           },
         ]);
-        expect(yield* storage.addressStatus(probe, list.id)).toBe("mailable");
+        expect(yield* storage.addressStatus(probe, scopeOf(list))).toBe("mailable");
 
         expect(
           yield* Effect.flip(site.subscriptions.confirm({ payload: confirmation })),
@@ -145,10 +152,22 @@ export const subscriptionsSuite = (test: LiveTest) => {
         const admin = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const storage = yield* liveStorage(settings.tableName);
         const runId = yield* newIdentifier;
-        const list = yield* admin.lists.create({ payload: { name: `waitlist-${runId}` } });
-        const updates = yield* admin.lists.create({ payload: { name: `updates-${runId}` } });
-        const accounts = yield* admin.lists.create({ payload: { name: `accounts-${runId}` } });
-        const foreign = yield* admin.lists.create({ payload: { name: `foreign-${runId}` } });
+
+        const list = yield* admin.lists.create({
+          payload: { name: `waitlist-${runId}`, kind: "topic", category: "marketing" },
+        });
+
+        const updates = yield* admin.lists.create({
+          payload: { name: `updates-${runId}`, kind: "topic", category: "product" },
+        });
+
+        const accounts = yield* admin.lists.create({
+          payload: { name: `accounts-${runId}`, kind: "topic", category: "service" },
+        });
+
+        const foreign = yield* admin.lists.create({
+          payload: { name: `foreign-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const created = yield* admin.keys.create({
           payload: { name: `live-single-${runId}`, lists: [list.id, updates.id, accounts.id] },
@@ -216,10 +235,10 @@ export const subscriptionsSuite = (test: LiveTest) => {
         yield* site.subscriptions.optOut({ payload: optOut });
 
         expect((yield* storage.addressRecord(probe)).optOuts).toStrictEqual([list.id]);
-        expect(yield* storage.addressStatus(probe, list.id)).toBe("unsubscribed");
+        expect(yield* storage.addressStatus(probe, scopeOf(list))).toBe("unsubscribed");
         expect(yield* statusOf(list.id)).toBe("optedOut");
         // ADR-0045: leaving one list keeps the others.
-        expect(yield* storage.addressStatus(probe, updates.id)).toBe("mailable");
+        expect(yield* storage.addressStatus(probe, scopeOf(updates))).toBe("mailable");
 
         // An existing customer is enrolled without an IP, but never back onto a list they left.
         const customer = {
@@ -306,6 +325,75 @@ export const subscriptionsSuite = (test: LiveTest) => {
           ),
         ).toStrictEqual(new Errors.Forbidden());
         expect(yield* Effect.flip(statusOf(foreign.id))).toStrictEqual(new Errors.Forbidden());
+
+        yield* admin.keys.revoke({ params: { id: created.id } });
+      }),
+    );
+
+    test(
+      "opts out of a segment's topic and never signs a segment back up",
+      Effect.gen(function* () {
+        const settings = yield* configuration;
+        const admin = yield* makeEmailerClient(settings.apiUrl, settings.token);
+        const storage = yield* liveStorage(settings.tableName);
+        const runId = yield* newIdentifier;
+
+        const topic = yield* admin.lists.create({
+          payload: { name: `topic-${runId}`, kind: "topic", category: "product" },
+        });
+
+        const segment = yield* admin.lists.create({
+          payload: { name: `segment-${runId}`, kind: "segment", topicId: topic.id },
+        });
+
+        expect(segment).toMatchObject({ kind: "segment", category: "product", topicId: topic.id });
+        expect(
+          yield* Effect.flip(
+            admin.lists.create({
+              payload: { name: `nested-${runId}`, kind: "segment", topicId: segment.id },
+            }),
+          ),
+        ).toStrictEqual(new Errors.TopicNotFound());
+
+        const created = yield* admin.keys.create({
+          payload: { name: `live-segment-${runId}`, lists: [topic.id, segment.id] },
+        });
+
+        const site = yield* makeEmailerClient(settings.apiUrl, Redacted.make(created.key));
+        const probe = yield* uniqueAddress;
+
+        const statusOf = (listId: string) =>
+          Effect.map(
+            site.subscriptions.status({ payload: { listId, email: probe } }),
+            ({ status }) => status,
+          );
+
+        const signUp = (listId: string) =>
+          site.subscriptions.subscribe({
+            payload: { listId, email: probe, consent, ip: "203.0.113.7" },
+          });
+
+        expect(yield* signUp(segment.id)).toStrictEqual(
+          Schemas.Subscribed.make({ listId: segment.id }),
+        );
+
+        yield* site.subscriptions.optOut({ payload: { listId: segment.id, email: probe } });
+
+        expect((yield* storage.addressRecord(probe)).optOuts).toStrictEqual([topic.id]);
+        expect(yield* statusOf(segment.id)).toBe("optedOut");
+        expect(yield* statusOf(topic.id)).toBe("optedOut");
+
+        // A segment's sign-up is the operator's selection, so it never lifts the topic's opt-out.
+        expect(yield* Effect.flip(signUp(segment.id))).toStrictEqual(
+          new Errors.AddressOptedOut({ email: probe }),
+        );
+
+        // A consent sign-up to the topic itself does, for the topic and its segments.
+        expect(yield* signUp(topic.id)).toStrictEqual(
+          Schemas.Subscribed.make({ listId: topic.id }),
+        );
+        expect(yield* statusOf(topic.id)).toBe("subscribed");
+        expect(yield* statusOf(segment.id)).toBe("subscribed");
 
         yield* admin.keys.revoke({ params: { id: created.id } });
       }),

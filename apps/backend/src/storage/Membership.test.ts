@@ -175,7 +175,16 @@ describe("listMembers", () => {
 
   const otherContactId = "0195f0a0-1111-4222-8333-44444444c002";
 
-  const listItem = { pk: { S: `LIST#${listId}` }, sk: { S: "META" } };
+  const listItem = {
+    pk: { S: `LIST#${listId}` },
+    sk: { S: "META" },
+    v: { N: "1" },
+    id: { S: listId },
+    name: { S: "Monthly" },
+    createdAt: { S: createdAt },
+    kind: { S: "topic" },
+    category: { S: "marketing" },
+  };
 
   const contactItem = (id: string) => ({
     pk: { S: `CONTACT#${id}` },
@@ -204,7 +213,7 @@ describe("listMembers", () => {
         query: [succeeded],
       });
 
-      const page = yield* operationsFor(table).listMembers(listId, 25, undefined);
+      const { page } = yield* operationsFor(table).listMembers(listId, 25, undefined);
 
       // Absent rather than `undefined`, which the API would encode as `null`.
       expect(page).toStrictEqual({ items: [] });
@@ -229,7 +238,7 @@ describe("listMembers", () => {
           ],
         });
 
-        const page = yield* operationsFor(table).listMembers(listId, 25, undefined);
+        const { page } = yield* operationsFor(table).listMembers(listId, 25, undefined);
 
         expect(table.queryRequests[0]?.ConsistentRead).toBe(true);
         expect(table.queryRequests[0]?.Limit).toBe(25);
@@ -252,7 +261,7 @@ describe("listMembers", () => {
         ],
       });
 
-      const page = yield* operationsFor(table).listMembers(listId, 25, undefined);
+      const { page } = yield* operationsFor(table).listMembers(listId, 25, undefined);
 
       expect(page.items).toStrictEqual([]);
       expect(page.nextCursor).toBe(contactId);
@@ -287,7 +296,7 @@ describe("listMembers", () => {
         batchGetItem: [Effect.succeed({ Responses: { [physicalName]: [contactItem(contactId)] } })],
       });
 
-      const page = yield* operationsFor(table).listMembers(listId, 25, undefined);
+      const { page } = yield* operationsFor(table).listMembers(listId, 25, undefined);
 
       expect(page.items.map((contact) => contact.id)).toStrictEqual([contactId]);
     }),

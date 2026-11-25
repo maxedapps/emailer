@@ -66,6 +66,18 @@ const members = [renders, unreadable, unnamed, padded, filtered, unsubscribed];
 
 const statuses = new Map<string, AddressStatus>([[unsubscribed.email, "unsubscribed"]]);
 
+const topicId = "0195f0a0-1111-4222-8333-44444444209e";
+
+/** A segment, whose members are judged by the opt-outs of its topic (ADR-0048). */
+const checkedList: Schemas.ContactList = {
+  id: listId,
+  name: "Launch buyers",
+  createdAt: "2026-09-11T09:00:00.000Z",
+  kind: "segment",
+  category: "marketing",
+  topicId,
+};
+
 const configuration = Layer.succeed(ConfigProvider.ConfigProvider)(
   ConfigProvider.fromEnvRecord({
     EMAILER_POSTAL_ADDRESS: "Example Street 1, 12345 Example City",
@@ -84,9 +96,15 @@ const fixture = () => {
         Effect.sync(() => {
           reads.push(`members ${list} ${limit} ${cursor ?? "start"}`);
 
-          return { items: members, nextCursor: "0195f0a0-1111-4222-8333-44444444c006" };
+          return {
+            list: checkedList,
+            page: { items: members, nextCursor: "0195f0a0-1111-4222-8333-44444444c006" },
+          };
         }),
-      addressStatus: (email) => Effect.succeed(statuses.get(email) ?? ("mailable" as const)),
+      addressStatus: (email, scope) =>
+        Effect.succeed(
+          scope.topicId === topicId ? (statuses.get(email) ?? ("mailable" as const)) : "mailable",
+        ),
     }),
     Layer.succeed(CampaignStore)({
       ...unusedCampaigns,
@@ -112,7 +130,7 @@ const fixture = () => {
 
 describe("checkPage", () => {
   it.effect(
-    "renders every mailable member the filter keeps, naming failures, fallbacks and odd values",
+    "renders every member mailable on the list's topic the filter keeps, naming failures, fallbacks and odd values",
     () =>
       Effect.gen(function* () {
         const fix = fixture();

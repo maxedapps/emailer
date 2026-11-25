@@ -5,6 +5,7 @@ import { Effect, Result } from "effect";
 import { describe, expect } from "vitest";
 
 import { newIdentifier } from "../Identifiers.ts";
+import { scopeOf } from "../storage/Lists.ts";
 
 import {
   awaitAddressStatus,
@@ -33,7 +34,10 @@ export const draftingSuite = (test: LiveTest) => {
         const settings = yield* configuration;
         const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `drafting-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `drafting-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const campaign = yield* client.campaigns.create({
           payload: { listId: list.id, subject: `Draft ${runId}`, text: `First text${textFooter}` },
@@ -85,7 +89,10 @@ export const draftingSuite = (test: LiveTest) => {
         const settings = yield* configuration;
         const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `scheduled-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `scheduled-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const campaign = yield* client.campaigns.create({
           payload: { listId: list.id, subject: `Scheduled ${runId}`, text: `Later${textFooter}` },
@@ -121,7 +128,10 @@ export const draftingSuite = (test: LiveTest) => {
         const settings = yield* configuration;
         const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `preview-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `preview-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const campaign = yield* client.campaigns.create({
           payload: {
@@ -172,7 +182,11 @@ export const draftingSuite = (test: LiveTest) => {
         const storage = yield* liveStorage(settings.tableName);
         const runId = yield* newIdentifier;
         const [named, unnamed] = [simulator("success", runId, 2), simulator("success", runId, 3)];
-        const list = yield* client.lists.create({ payload: { name: `tests-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `tests-${runId}`, kind: "topic", category: "marketing" },
+        });
+
         const ada = yield* client.contacts.create({ payload: { email: named, name: "Ada" } });
 
         for (const contactId of [ada.id, yield* contactFor(storage, unnamed)]) {
@@ -249,7 +263,10 @@ export const draftingSuite = (test: LiveTest) => {
         const storage = yield* liveStorage(settings.tableName);
         const runId = yield* newIdentifier;
         const bounce = simulator("bounce", runId);
-        const list = yield* client.lists.create({ payload: { name: `test-bounce-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `test-bounce-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const campaign = yield* client.campaigns.create({
           payload: {
@@ -262,7 +279,7 @@ export const draftingSuite = (test: LiveTest) => {
         const result = yield* testToSimulators(client, campaign.id, { to: [bounce] });
 
         expect(result.recipients[0]?.outcome).toBe("accepted");
-        expect(yield* awaitAddressStatus(storage, bounce, list.id, "suppressed")).toBe(
+        expect(yield* awaitAddressStatus(storage, bounce, scopeOf(list), "suppressed")).toBe(
           "suppressed",
         );
 

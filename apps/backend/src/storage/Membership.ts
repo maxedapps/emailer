@@ -17,7 +17,7 @@ import {
   retryLostRace,
 } from "./Contacts.ts";
 import { itemReader, keyCodec, num, recordVersion, str, tableLogicalId } from "./Items.ts";
-import { listKey } from "./Lists.ts";
+import { listKey, readList } from "./Lists.ts";
 
 import type { ContactRecord } from "./Contacts.ts";
 import type {
@@ -271,18 +271,21 @@ export const membershipOperations = (
    * Members are read from the base table, never from the index, and hydrated into whole contacts:
    * a caller listing a list's members wants the people, and bare identifiers would only force a
    * second round trip per member. `ListNotFound` means the list itself is absent, which is a different
-   * answer from a list with no members.
+   * answer from a list with no members. The list item, read first for that, comes back with the page:
+   * a send decides each member's opt-out by the list's topic and category (ADR-0048).
    */
   const listMembers = Effect.fn("Storage.listMembers")(function* (
     listId: string,
     limit: number,
     cursor: string | undefined,
   ) {
-    const list = yield* readItem("listMembers", listKey(listId));
+    const stored = yield* readItem("listMembers", listKey(listId));
 
-    if (list.Item === undefined) {
+    if (stored.Item === undefined) {
       return yield* new ListNotFound();
     }
+
+    const list = yield* readList("listMembers", stored.Item);
 
     const request = {
       KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
@@ -321,17 +324,16 @@ export const membershipOperations = (
     const last = page.LastEvaluatedKey;
 
     if (last === undefined) {
-      return { items: contacts } satisfies StoredPage<Schemas.Contact, string>;
+      const members: StoredPage<Schemas.Contact, string> = { items: contacts };
+
+      return { list, page: members };
     }
 
     // A `LastEvaluatedKey` that cannot be turned into a cursor would silently end the listing, so
     // it is decoded rather than read: a page that is there but unreachable is corrupt, not absent.
     const { sk } = yield* decodeMemberCursor(last).pipe(corrupt("listMembers"));
 
-    return { items: contacts, nextCursor: sk.slice("MEMBER#".length) } satisfies StoredPage<
-      Schemas.Contact,
-      string
-    >;
+    return { list, page: { items: contacts, nextCursor: sk.slice("MEMBER#".length) } };
   });
 
   /**

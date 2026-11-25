@@ -483,7 +483,7 @@ describe("updateContact", () => {
                   Table: tableLogicalId,
                   Key: { pk: { S: `ADDRESS#${email}` }, sk: { S: "ADDRESS" } },
                   ConditionExpression:
-                    "attribute_not_exists(optOuts) AND attribute_not_exists(leftAllLists)",
+                    "attribute_not_exists(optOuts) AND attribute_not_exists(leftAllLists) AND attribute_not_exists(leftAllMarketing)",
                 },
               },
               {

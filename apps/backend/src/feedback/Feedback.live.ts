@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { describe, expect } from "vitest";
 
 import { newIdentifier } from "../Identifiers.ts";
+import { scopeOf } from "../storage/Lists.ts";
 
 import {
   accountSendQuota,
@@ -36,7 +37,10 @@ export const feedbackSuite = (test: LiveTest) => {
         const runId = yield* newIdentifier;
         const bounce = simulator("bounce", runId);
         const complaint = simulator("complaint", runId);
-        const list = yield* client.lists.create({ payload: { name: `feedback-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `feedback-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* client.lists.import({
           params: { listId: list.id },
@@ -69,10 +73,10 @@ export const feedbackSuite = (test: LiveTest) => {
           feedback: { bounced: 1, complained: 1 },
         });
 
-        expect(yield* awaitAddressStatus(storage, bounce, list.id, "suppressed")).toBe(
+        expect(yield* awaitAddressStatus(storage, bounce, scopeOf(list), "suppressed")).toBe(
           "suppressed",
         );
-        expect(yield* awaitAddressStatus(storage, complaint, list.id, "suppressed")).toBe(
+        expect(yield* awaitAddressStatus(storage, complaint, scopeOf(list), "suppressed")).toBe(
           "suppressed",
         );
 
@@ -109,7 +113,10 @@ export const feedbackSuite = (test: LiveTest) => {
         const quota = yield* accountSendQuota;
         const runId = yield* newIdentifier;
         const reader = simulator("success", runId);
-        const list = yield* client.lists.create({ payload: { name: `opens-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `opens-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* client.lists.import({
           params: { listId: list.id },

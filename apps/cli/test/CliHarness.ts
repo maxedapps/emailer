@@ -44,7 +44,13 @@ export const confirmUrl = "https://www.example.com/newsletter/confirm";
 
 export const textBody = "Hello there";
 
-export const readers: Schemas.ContactList = { id: listId, name: "Readers", createdAt };
+export const readers: Schemas.ContactList = {
+  id: listId,
+  name: "Readers",
+  createdAt,
+  kind: "topic",
+  category: "marketing",
+};
 
 export const draft: Schemas.Campaign = {
   id: campaignId,
@@ -180,7 +186,10 @@ export const fakeService = (seed: Seed = {}) => {
 
   const listsGroup = HttpApiBuilder.group(EmailerApi, "lists", (handlers) =>
     handlers.handleAll({
-      create: unused("lists.create"),
+      create: (request) =>
+        receive("lists.create", { payload: request.payload }).pipe(
+          Effect.as({ ...readers, name: request.payload.name }),
+        ),
       get: (request) =>
         receive("lists.get", { params: request.params }).pipe(
           Effect.andThen(found(lists.get(request.params.id), new Errors.ListNotFound())),
@@ -349,6 +358,8 @@ export const fakeService = (seed: Seed = {}) => {
             optOuts: [listId],
             leftAllLists: false,
             rejoined: [],
+            leftAllMarketing: false,
+            rejoinedMarketing: [],
             suppression: { reason: "bounce" as const, suppressedAt: createdAt },
             transientBounces: [],
             consents: [],
@@ -364,6 +375,8 @@ export const fakeService = (seed: Seed = {}) => {
             optOuts: [],
             leftAllLists: false,
             rejoined: [],
+            leftAllMarketing: false,
+            rejoinedMarketing: [],
             transientBounces: [],
             consents: [],
             pending: [],

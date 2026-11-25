@@ -12,12 +12,15 @@ import {
   tableLogicalId,
 } from "./Items.ts";
 
+import { topicReads } from "./Lists.ts";
+
+import type { OptOutScope } from "./Lists.ts";
 import type { Action, QueryPrimitives, ReadPrimitives, UpdatePrimitives } from "./Primitives.ts";
 
 /**
- * What is known about a mailbox independently of any contact, and outliving one: the lists its
- * owner opted out of (every list, for an opt-out from before ADR-0045), that the mail system reported it undeliverable, and its recent transient
- * bounces. One item holds all three, so the status before each send is one read. It is keyed by
+ * What is known about a mailbox independently of any contact, and outliving one: the topics its
+ * owner opted out of (every list, for an opt-out from before ADR-0045; all marketing, when they
+ * chose so), that the mail system reported it undeliverable, and its recent transient bounces. One item holds all three, so the status before each send is one read. It is keyed by
  * mailbox rather than by contact, so deleting and re-creating a contact escapes none of it. The
  * `EMAIL#` reservation is keyed by address too, but it is contact identity and belongs to
  * `Contacts.ts`.
@@ -107,7 +110,7 @@ export interface AddressSuppression {
   readonly suppressedAt: string;
 }
 
-/** An opt-out from one list. */
+/** An opt-out from the mail of the list a link or a site names. */
 export interface AddressOptOut {
   readonly email: string;
   readonly listId: string;
@@ -122,6 +125,8 @@ const readStatus = itemReader(
     optOuts: Schema.optionalKey(Schema.Array(Schema.String)),
     leftAllLists: Schema.optionalKey(Schema.Boolean),
     rejoined: Schema.optionalKey(Schema.Array(Schema.String)),
+    leftAllMarketing: Schema.optionalKey(Schema.Boolean),
+    rejoinedMarketing: Schema.optionalKey(Schema.Array(Schema.String)),
     suppression: Schema.optionalKey(Schema.Unknown),
     transientBounces: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
@@ -132,6 +137,8 @@ const AddressItem = Schema.Struct({
   optOuts: Schema.optionalKey(Schemas.AddressRecord.fields.optOuts),
   leftAllLists: Schema.optionalKey(Schemas.AddressRecord.fields.leftAllLists),
   rejoined: Schema.optionalKey(Schemas.AddressRecord.fields.rejoined),
+  leftAllMarketing: Schema.optionalKey(Schemas.AddressRecord.fields.leftAllMarketing),
+  rejoinedMarketing: Schema.optionalKey(Schemas.AddressRecord.fields.rejoinedMarketing),
   suppression: Schemas.AddressRecord.fields.suppression,
   transientBounces: Schema.optionalKey(Schema.Array(Schema.String)),
 });
@@ -233,39 +240,75 @@ export const mailboxFeedbackWrites = (primitives: Pick<UpdatePrimitives, "update
 };
 
 /**
- * An opt-out: one update that adds the list to the mailbox's opt-outs, which keeps that list away
- * (ADR-0045). It is the public unsubscribe function's whole persistence need, and so its one DynamoDB permission: split from the reader and
- * from suppression precisely so the one unauthenticated surface in the system cannot read, query or
- * delete anything. The API's opt-out on a site's behalf makes the same write (ADR-0037).
+ * The opt-outs: the public unsubscribe function's whole persistence need, split from suppression
+ * so the one unauthenticated surface in the system can read nothing but a list's topic and cannot
+ * query or delete anything (ADR-0004, ADR-0048). The API's opt-out on a site's behalf makes the
+ * same writes (ADR-0037).
  */
-export const optOutWrites = (primitives: Pick<UpdatePrimitives, "update">) => {
+export const optOutWrites = (
+  primitives: Pick<ReadPrimitives, "readAttributes"> & Pick<UpdatePrimitives, "update">,
+) => {
   const { update } = primitives;
+  const { topicOf } = topicReads(primitives);
 
-  /** Adding to a set is idempotent, so a repeat changes nothing. */
-  const optOut = Effect.fn("Storage.optOut")((request: AddressOptOut) => {
+  /**
+   * Adds the topic of the named list to the mailbox's opt-outs, which leaves that topic and every
+   * segment of it (ADR-0048). A set adds idempotently.
+   */
+  const optOut = Effect.fn("Storage.optOut")(function* (request: AddressOptOut) {
+    const topicId = yield* topicOf(request.listId);
     const stamp = stamped(request.email);
 
-    return update("optOut", {
+    yield* update("optOut", {
       Key: addressKey(request.email),
-      UpdateExpression: `SET ${stamp.expression} ADD optOuts :list`,
-      ExpressionAttributeValues: { ...stamp.values, ":list": strSet([request.listId]) },
+      UpdateExpression: `SET ${stamp.expression} ADD optOuts :topic`,
+      ExpressionAttributeValues: { ...stamp.values, ":topic": strSet([topicId]) },
     });
   });
 
-  return { optOut } as const;
+  /**
+   * Leaves the named list's topic, as {@link optOut} does, and every marketing topic, present and
+   * future, including any it joined again since it last left them all (ADR-0048). One write, so
+   * the broader choice never lands without the narrower one. Repeating it changes nothing.
+   */
+  const optOutOfMarketing = Effect.fn("Storage.optOutOfMarketing")(function* (
+    request: AddressOptOut,
+  ) {
+    const topicId = yield* topicOf(request.listId);
+    const stamp = stamped(request.email);
+
+    yield* update("optOutOfMarketing", {
+      Key: addressKey(request.email),
+      UpdateExpression: `SET ${stamp.expression}, leftAllMarketing = :left REMOVE rejoinedMarketing ADD optOuts :topic`,
+      ExpressionAttributeValues: {
+        ...stamp.values,
+        ":left": { BOOL: true },
+        ":topic": strSet([topicId]),
+      },
+    });
+  });
+
+  return { optOut, optOutOfMarketing } as const;
 };
 
-/** What an address left: the lists it opted out of one by one, and every list (ADR-0047). */
+/**
+ * What an address left: the topics it opted out of one by one, every list (ADR-0047) and all
+ * marketing (ADR-0048).
+ */
 export interface OptOutState {
   readonly optOuts: ReadonlyArray<string>;
   /** It opted out while an opt-out still covered every list, existing and future. */
   readonly leftAllLists: boolean;
-  /** The lists it joined again on consent since it left all lists. */
+  /** The topics it joined again on consent since it left all lists. */
   readonly rejoined: ReadonlyArray<string>;
+  /** It left every marketing topic, existing and future. */
+  readonly leftAllMarketing: boolean;
+  /** The marketing topics it joined again on consent since it last left all marketing. */
+  readonly rejoinedMarketing: ReadonlyArray<string>;
 }
 
 /** The address item as a send or a sign-up decides on it: what it left, and its mailbox. */
-interface AddressState extends OptOutState {
+export interface AddressState extends OptOutState {
   readonly mailbox: Schemas.MailboxStatus;
 }
 
@@ -274,36 +317,55 @@ const unrecorded: AddressState = {
   optOuts: [],
   leftAllLists: false,
   rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
   mailbox: "mailable",
 };
 
-/**
- * An opt-out keeps the address off the list it left and no other (ADR-0045); one from before that
- * keeps it off every list it has not joined again on consent since (ADR-0047). Sends, test sends
- * and sign-ups all decide by this.
- */
-export const optedOutOf = (state: OptOutState, listId: string): boolean =>
-  state.optOuts.includes(listId) || (state.leftAllLists && !state.rejoined.includes(listId));
+/** Whether leaving all marketing keeps the address off this list (ADR-0048). */
+const leftItsMarketing = (state: OptOutState, scope: OptOutScope): boolean =>
+  scope.category === "marketing" &&
+  state.leftAllMarketing &&
+  !state.rejoinedMarketing.includes(scope.topicId);
 
 /**
- * Brings an address back onto a list it left: the list leaves its opt-outs and, for an address that
- * left all lists, joins the lists it rejoined. Only a consent does this, inside its join
- * transaction (ADR-0045, ADR-0047).
+ * An opt-out keeps the address off its topic, every segment of it, and no other topic (ADR-0045,
+ * ADR-0048); one from before ADR-0045 keeps it off every topic it has not joined again on consent
+ * since (ADR-0047); leaving all marketing keeps it off every marketing topic it has not joined
+ * again since. Sends, test sends, sign-ups and the status read all decide by this.
+ */
+export const optedOutOf = (state: OptOutState, scope: OptOutScope): boolean =>
+  state.optOuts.includes(scope.topicId) ||
+  (state.leftAllLists && !state.rejoined.includes(scope.topicId)) ||
+  leftItsMarketing(state, scope);
+
+/**
+ * Brings an address back onto a topic it left: the topic leaves its opt-outs and joins the topics
+ * it rejoined after leaving all lists or all marketing, whichever it did. Only a consent does this,
+ * inside its join transaction (ADR-0045, ADR-0047, ADR-0048).
  */
 export const rejoinAction = (
   email: string,
-  listId: string,
-  state: Pick<OptOutState, "leftAllLists">,
-): Action<never> => ({
-  Update: {
-    Table: tableLogicalId,
-    Key: addressKey(email),
-    UpdateExpression: state.leftAllLists
-      ? "DELETE optOuts :list ADD rejoined :list"
-      : "DELETE optOuts :list",
-    ExpressionAttributeValues: { ":list": strSet([listId]) },
-  },
-});
+  scope: OptOutScope,
+  state: OptOutState,
+): Action<never> => {
+  const rejoins = [
+    ...(state.leftAllLists ? ["rejoined :topic"] : []),
+    ...(leftItsMarketing(state, scope) ? ["rejoinedMarketing :topic"] : []),
+  ];
+
+  return {
+    Update: {
+      Table: tableLogicalId,
+      Key: addressKey(email),
+      UpdateExpression:
+        rejoins.length === 0
+          ? "DELETE optOuts :topic"
+          : `DELETE optOuts :topic ADD ${rejoins.join(", ")}`,
+      ExpressionAttributeValues: { ":topic": strSet([scope.topicId]) },
+    },
+  };
+};
 
 /** The lists an address left, and whether its mailbox takes mail at all: one strongly consistent read. */
 export const readAddressState = Effect.fnUntraced(function* (
@@ -323,6 +385,8 @@ export const readAddressState = Effect.fnUntraced(function* (
     optOuts: stored.optOuts ?? [],
     leftAllLists: stored.leftAllLists ?? false,
     rejoined: stored.rejoined ?? [],
+    leftAllMarketing: stored.leftAllMarketing ?? false,
+    rejoinedMarketing: stored.rejoinedMarketing ?? [],
     mailbox: mailboxStatusOf(stored, yield* DateTime.now),
   } satisfies AddressState;
 });
@@ -336,11 +400,11 @@ export const addressReads = (primitives: ReadPrimitives & QueryPrimitives) => {
   /** An opt-out is the human's decision and answers ahead of the mail system's. */
   const addressStatus = Effect.fn("Storage.addressStatus")(function* (
     email: string,
-    listId: string,
+    scope: OptOutScope,
   ) {
     const state = yield* readAddressState(primitives, "addressStatus", email);
 
-    return optedOutOf(state, listId) ? ("unsubscribed" as const) : state.mailbox;
+    return optedOutOf(state, scope) ? ("unsubscribed" as const) : state.mailbox;
   });
 
   /**
@@ -379,6 +443,8 @@ export const addressReads = (primitives: ReadPrimitives & QueryPrimitives) => {
       optOuts: stored.optOuts ?? [],
       leftAllLists: stored.leftAllLists ?? false,
       rejoined: stored.rejoined ?? [],
+      leftAllMarketing: stored.leftAllMarketing ?? false,
+      rejoinedMarketing: stored.rejoinedMarketing ?? [],
       transientBounces: stored.transientBounces ?? [],
       consents,
       pending,

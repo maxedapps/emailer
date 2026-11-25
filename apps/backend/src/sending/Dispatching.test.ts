@@ -88,9 +88,18 @@ const dispatchEnv = {
 const configurationOf = (env: Readonly<Record<string, string>>) =>
   Layer.succeed(ConfigProvider.ConfigProvider)(ConfigProvider.fromEnvRecord(env));
 
-/** The unsubscribe link a member's message carries. */
-const linkOf = (member: Schemas.Contact) =>
-  unsubscribeLink({ mailbox: member.email, listId }).pipe(
+/** The campaign's list: a marketing topic, unless a scenario names a segment. */
+const topicList: Schemas.ContactList = {
+  id: listId,
+  name: "Readers",
+  createdAt: "2026-09-11T09:00:00.000Z",
+  kind: "topic",
+  category: "marketing",
+};
+
+/** The unsubscribe link a member's message carries: it leaves the list's topic (ADR-0048). */
+const linkOf = (member: Schemas.Contact, topicId = listId) =>
+  unsubscribeLink({ mailbox: member.email, listId: topicId }).pipe(
     Effect.provide(configurationOf(dispatchEnv)),
   );
 
@@ -124,10 +133,11 @@ interface World {
   /** Every copy read, by key, in order. */
   readonly copyReads: Array<string>;
   readonly listMissing: boolean;
+  readonly list: Schemas.ContactList;
   readonly members: ReadonlyArray<Schemas.Contact>;
   readonly nextCursor: string | undefined;
   readonly statuses: ReadonlyMap<string, MailboxStatus>;
-  /** Each opt-out as `<email> <listId>`. */
+  /** Each opt-out as `<email> <topicId>`. */
   readonly optOuts: ReadonlySet<string>;
   readonly rows: Map<string, RecipientRow>;
   readonly counters: { accepted: number; rejected: number; uncertain: number; skipped: number };
@@ -188,15 +198,17 @@ const storageLayer = (world: World): Layer.Layer<AudienceStore | CampaignStore> 
 
           const items = [...world.members];
 
-          return world.nextCursor === undefined
-            ? { items }
-            : { items, nextCursor: world.nextCursor };
+          return {
+            list: world.list,
+            page:
+              world.nextCursor === undefined ? { items } : { items, nextCursor: world.nextCursor },
+          };
         }),
-      addressStatus: (email, list) =>
+      addressStatus: (email, scope) =>
         Effect.sync(() => {
           world.statusCalls.push(email);
 
-          return world.optOuts.has(`${email} ${list}`)
+          return world.optOuts.has(`${email} ${scope.topicId}`)
             ? ("unsubscribed" as const)
             : (world.statuses.get(email) ?? ("mailable" as const));
         }),
@@ -465,8 +477,9 @@ interface Scenario {
   readonly beginOutcome?: "running" | "stale";
   readonly checkpointOutcome?: "updated" | "condition-failed";
   readonly listMissing?: boolean;
+  readonly list?: Schemas.ContactList;
   readonly statuses?: ReadonlyArray<readonly [string, MailboxStatus]>;
-  readonly optOuts?: ReadonlyArray<readonly [email: string, listId: string]>;
+  readonly optOuts?: ReadonlyArray<readonly [email: string, topicId: string]>;
   /** Members a previous delivery of the slice already claimed. */
   readonly claimed?: ReadonlyArray<Schemas.Contact>;
   readonly guard?: SendAllowance;
@@ -505,6 +518,7 @@ const fixture = (scenario: Scenario = {}): Fixture => {
     slowCopies: new Map(scenario.slowCopies ?? []),
     copyReads: [],
     listMissing: scenario.listMissing ?? false,
+    list: scenario.list ?? topicList,
     members: scenario.members ?? [memberA],
     nextCursor: scenario.nextCursor,
     statuses: new Map(scenario.statuses ?? []),
@@ -919,6 +933,28 @@ describe("runSlice", () => {
 
       expect(fix.world.skips).toHaveLength(0);
       expect(fix.mailer.sent).toHaveLength(1);
+    }),
+  );
+
+  // ADR-0048: a segment's mail is its topic's, so an opt-out from the topic skips it and its link
+  // leaves the topic.
+  it.effect("skips a segment's members who left its topic, linking the rest to the topic", () =>
+    Effect.gen(function* () {
+      const topicId = "0195f0a0-1111-4222-8333-44444444209e";
+
+      const fix = fixture({
+        list: { ...topicList, kind: "segment", topicId },
+        members: [memberA, memberB],
+        optOuts: [[memberA.email, topicId]],
+      });
+
+      successOf(yield* runSliceNow(fix));
+
+      expect(fix.world.skips).toStrictEqual([{ contactId: memberA.id, reason: "unsubscribed" }]);
+      expect(fix.mailer.sent.map((message) => message.recipient)).toStrictEqual([memberB.email]);
+      expect(fix.mailer.sent[0]?.mail).toMatchObject({
+        unsubscribeUrl: yield* linkOf(memberB, topicId),
+      });
     }),
   );
 

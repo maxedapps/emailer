@@ -94,7 +94,10 @@ export const apiSuite = (test: LiveTest) => {
           timeoutMs: Duration.toMillis(timeout),
         });
 
-        const list = yield* client.lists.create({ payload: { name: `sixty-${runId}` } });
+        const list = yield* client.lists.create({
+          payload: { name: `sixty-${runId}`, kind: "topic", category: "marketing" },
+        });
+
         const html = `<html><body><p>Hello</p>${htmlFooter}</body></html>`;
 
         yield* importSuccessContacts(client, list.id, runId, 60);
@@ -165,7 +168,10 @@ export const apiSuite = (test: LiveTest) => {
         const quota = yield* accountSendQuota;
         const timeout = campaignStateTimeout(2, quota?.MaxSendRate);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `race-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `race-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* importSuccessContacts(client, list.id, runId, 2);
 
@@ -216,7 +222,10 @@ export const apiSuite = (test: LiveTest) => {
         const timeout = campaignStateTimeout(3, quota?.MaxSendRate);
         const runId = yield* newIdentifier;
         const filter = { plan: "pro" };
-        const list = yield* client.lists.create({ payload: { name: `filter-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `filter-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         const proA = yield* client.contacts.create({
           payload: {
@@ -324,7 +333,10 @@ export const apiSuite = (test: LiveTest) => {
         );
 
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `schedule-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `schedule-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* importSuccessContacts(client, list.id, runId, 2);
 
@@ -393,7 +405,10 @@ export const apiSuite = (test: LiveTest) => {
         const quota = yield* accountSendQuota;
         const timeout = campaignStateTimeout(2, quota?.MaxSendRate);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `cancel-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `cancel-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* importSuccessContacts(client, list.id, runId, 2);
 
@@ -458,7 +473,10 @@ export const apiSuite = (test: LiveTest) => {
         const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const quota = yield* accountSendQuota;
         const timeout = campaignStateTimeout(0, quota?.MaxSendRate);
-        const list = yield* client.lists.create({ payload: { name: "empty audience" } });
+
+        const list = yield* client.lists.create({
+          payload: { name: "empty audience", kind: "topic", category: "marketing" },
+        });
 
         const campaign = yield* client.campaigns.create({
           payload: { listId: list.id, subject: "Never sent", text: `Never sent.${textFooter}` },
@@ -488,7 +506,11 @@ export const apiSuite = (test: LiveTest) => {
         const quota = yield* accountSendQuota;
         const timeout = campaignStateTimeout(400, quota?.MaxSendRate);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `breaker-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `breaker-${runId}`, kind: "topic", category: "marketing" },
+        });
+
         const contacts: Array<{ readonly email: string }> = [];
 
         for (let n = 0; n < 200; n += 1) {
@@ -591,7 +613,9 @@ export const apiSuite = (test: LiveTest) => {
           expect((yield* describeAlarms(accountBounceAlarmName)).StateValue).toBe("ALARM");
           expect((yield* describeAlarms(setBounceAlarmName)).StateValue).toBe("ALARM");
 
-          const list = yield* client.lists.create({ payload: { name: `gate-${runId}` } });
+          const list = yield* client.lists.create({
+            payload: { name: `gate-${runId}`, kind: "topic", category: "marketing" },
+          });
 
           yield* importSuccessContacts(client, list.id, runId, 5);
 
@@ -710,7 +734,9 @@ export const apiSuite = (test: LiveTest) => {
         );
 
         const attempt = yield* Effect.result(
-          client.lists.create({ payload: { name: "should not exist" } }),
+          client.lists.create({
+            payload: { name: "should not exist", kind: "topic", category: "marketing" },
+          }),
         );
 
         expect(Result.isFailure(attempt) ? attempt.failure : undefined).toBeInstanceOf(
@@ -730,12 +756,18 @@ export const apiSuite = (test: LiveTest) => {
         const listId = yield* newIdentifier;
         const now = yield* nowIso;
         const contactId = yield* contactFor(storage, yield* uniqueAddress);
-        yield* storage.createList({ id: listId, name: "condition probe", createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: "condition probe",
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
 
         yield* storage.addMember(listId, contactId, now);
         yield* storage.addMember(listId, contactId, now);
 
-        const members = yield* storage.listMembers(listId, 100, undefined);
+        const { page: members } = yield* storage.listMembers(listId, 100, undefined);
 
         expect(members.items.map((contact) => contact.id)).toStrictEqual([contactId]);
 
@@ -764,7 +796,13 @@ export const apiSuite = (test: LiveTest) => {
         // directions is proven by creating the list and adding the contact again: both member
         // `Put`s are conditional on absence, and `addMember` reports `already-member` if the
         // refused attempt had left either behind.
-        yield* storage.createList({ id: listId, name: "missing-list probe", createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: "missing-list probe",
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
 
         yield* storage.addMember(listId, contactId, now);
 
@@ -835,7 +873,13 @@ export const apiSuite = (test: LiveTest) => {
         for (let index = 0; index < 2; index += 1) {
           const id = yield* newIdentifier;
 
-          yield* storage.createList({ id, name: `cursor probe ${index}`, createdAt: now });
+          yield* storage.createList({
+            id,
+            name: `cursor probe ${index}`,
+            createdAt: now,
+            kind: "topic",
+            category: "marketing",
+          });
           created.push(id);
         }
 
@@ -952,12 +996,18 @@ export const apiSuite = (test: LiveTest) => {
         const email = yield* uniqueAddress;
 
         yield* storage.createContact({ id, email, createdAt: now });
-        yield* storage.createList({ id: listId, name: "cascade probe", createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: "cascade probe",
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
         yield* storage.addMember(listId, id, now);
 
         yield* storage.deleteContact(id);
 
-        const members = yield* storage.listMembers(listId, 100, undefined);
+        const { page: members } = yield* storage.listMembers(listId, 100, undefined);
 
         expect(members.items).toStrictEqual([]);
         expect(yield* Effect.flip(storage.getContact(id))).toStrictEqual(
@@ -989,7 +1039,13 @@ export const apiSuite = (test: LiveTest) => {
         const listId = yield* newIdentifier;
         const now = yield* nowIso;
 
-        yield* storage.createList({ id: listId, name: "page probe", createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: "page probe",
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
 
         // Three batches of twenty: more members than one cascade page of forty clears, so the
         // list delete must run at least two transactions and follow its continuation key.
@@ -1009,7 +1065,7 @@ export const apiSuite = (test: LiveTest) => {
 
         expect(members).toHaveLength(60);
 
-        const before = yield* storage.listMembers(listId, 100, undefined);
+        const { page: before } = yield* storage.listMembers(listId, 100, undefined);
 
         expect(before.items).toHaveLength(60);
 
@@ -1033,7 +1089,13 @@ export const apiSuite = (test: LiveTest) => {
           throw new Error("the probe list produced no members");
         }
 
-        yield* storage.createList({ id: listId, name: "page probe", createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: "page probe",
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
 
         yield* storage.addMember(listId, rebuilt, now);
 
@@ -1067,7 +1129,13 @@ export const apiSuite = (test: LiveTest) => {
         const listId = yield* newIdentifier;
         const now = yield* nowIso;
 
-        yield* storage.createList({ id: listId, name: `stale-import-${listId}`, createdAt: now });
+        yield* storage.createList({
+          id: listId,
+          name: `stale-import-${listId}`,
+          createdAt: now,
+          kind: "topic",
+          category: "marketing",
+        });
 
         // The holder the import will read.
         const original = yield* contactFor(storage, address);
@@ -1095,7 +1163,7 @@ export const apiSuite = (test: LiveTest) => {
           { email: address, contactId: candidate, member: true },
         ]);
 
-        const members = yield* storage.listMembers(listId, 25, undefined);
+        const { page: members } = yield* storage.listMembers(listId, 25, undefined);
 
         expect(members.items.map((contact) => contact.id)).toStrictEqual([candidate]);
 

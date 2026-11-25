@@ -124,7 +124,7 @@ class ListsGroup extends HttpApiGroup.make("lists")
     HttpApiEndpoint.post("create", "/", {
       payload: Schemas.CreateListPayload,
       success: Schemas.ContactList.pipe(HttpApiSchema.status(201)),
-      error: [...storage],
+      error: [...storage, Errors.TopicNotFound],
     }),
     HttpApiEndpoint.get("get", "/:id", {
       params: { id: Schemas.EntityId },
@@ -274,6 +274,8 @@ class CampaignsGroup extends HttpApiGroup.make("campaigns")
         Errors.EmailServiceUnavailable,
         Errors.AlarmsUnavailable,
         Errors.CampaignNotFound,
+        // The campaign's list names the topic the copy's unsubscribe link leaves (ADR-0048).
+        Errors.ListNotFound,
         Errors.VariantNotFound,
         Errors.ContactNotFound,
         Errors.RenderFailed,
@@ -393,6 +395,7 @@ class SubscriptionsGroup extends HttpApiGroup.make("subscriptions")
         Errors.Forbidden,
         Errors.ConfirmationNotFound,
         Errors.ListNotFound,
+        Errors.AddressOptedOut,
         Errors.ContactChanged,
       ],
     }),
@@ -406,7 +409,7 @@ class SubscriptionsGroup extends HttpApiGroup.make("subscriptions")
     HttpApiEndpoint.post("status", "/status", {
       payload: Schemas.ListAddressPayload,
       success: Schemas.SubscriptionStatus,
-      error: [...storage, Errors.Forbidden],
+      error: [...storage, Errors.Forbidden, Errors.ListNotFound],
     }),
   )
   .prefix("/subscriptions")

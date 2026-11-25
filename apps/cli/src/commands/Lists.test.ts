@@ -22,6 +22,44 @@ const importFile = (contacts: ReadonlyArray<unknown>) =>
   Effect.flatMap(toJson({ contacts }), (contents) => tempFile("json", contents));
 
 describe("list management from the command line", () => {
+  // ADR-0048: what an unsubscribe from a list's mail leaves is chosen once, at creation.
+  it.effect.each([
+    [
+      "a topic of its category",
+      ["--category", "product"],
+      { name: "Updates", kind: "topic", category: "product" },
+    ],
+    [
+      "a segment of its topic",
+      ["--topic", listId],
+      { name: "Updates", kind: "segment", topicId: listId },
+    ],
+  ] as const)("creates %s", ([_label, flags, payload]) =>
+    Effect.gen(function* () {
+      const service = fakeService();
+
+      const run = yield* runCli(service, ["lists", "create", "--name", "Updates", ...flags]);
+
+      expect(Exit.isSuccess(run.exit)).toBe(true);
+      expect(service.payloadsOf("lists.create")).toStrictEqual([payload]);
+    }),
+  );
+
+  it.effect.each([
+    ["neither a category nor a topic", []],
+    ["both a category and a topic", ["--category", "marketing", "--topic", listId]],
+    ["a category that is none of the three", ["--category", "sales"]],
+  ] as const)("refuses a list with %s before any request", ([_label, flags]) =>
+    Effect.gen(function* () {
+      const service = fakeService();
+
+      const run = yield* runCli(service, ["lists", "create", "--name", "Updates", ...flags]);
+
+      expect(Exit.isFailure(run.exit)).toBe(true);
+      expect(service.received).toStrictEqual([]);
+    }),
+  );
+
   it.effect("rejects a malformed import file before issuing any request", () =>
     Effect.gen(function* () {
       const service = fakeService({ lists: [readers] });

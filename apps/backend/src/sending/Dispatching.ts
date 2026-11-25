@@ -13,6 +13,7 @@ import { chooseVariant, matchesAttributes } from "./Variants.ts";
 import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
 import { operationTimeout } from "../storage/Items.ts";
+import { scopeOf } from "../storage/Lists.ts";
 
 import type { DispatchMessage } from "./Dispatch.ts";
 import type { MessageContent } from "./Message.ts";
@@ -122,15 +123,18 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
     }
 
     // A list deleted mid-run leaves nobody to send to, so the run completes.
-    const page = yield* audience
+    const members = yield* audience
       .listMembers(listId, memberPageSize, previous)
       .pipe(Effect.catchTag("ListNotFound", () => Effect.undefined));
 
-    if (page === undefined) {
+    if (members === undefined) {
       yield* complete;
 
       return;
     }
+
+    const { page } = members;
+    const scope = scopeOf(members.list);
 
     // The rules are read once per slice, and a copy is read and compiled the first time a member of
     // the slice gets it: a copy nobody here gets is never read. Copies only change in a draft, so
@@ -166,7 +170,7 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
         continue;
       }
 
-      const status = yield* audience.addressStatus(member.email, listId);
+      const status = yield* audience.addressStatus(member.email, scope);
       const now = yield* nowIso;
 
       if (status !== "mailable") {
@@ -191,10 +195,12 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
         (yield* chooseVariant(message.campaignId, member, routes))?.key ?? Schemas.defaultCopy;
 
       // Minted before the claim: a claimed row is only ever settled by a submission, so a link that
-      // cannot be minted must stop the slice while the member is still unclaimed.
-      const unsubscribeUrl = yield* unsubscribeLink({ mailbox: member.email, listId }).pipe(
-        Effect.orDie,
-      );
+      // cannot be minted must stop the slice while the member is still unclaimed. It names the
+      // topic, which outlives a segment (ADR-0048).
+      const unsubscribeUrl = yield* unsubscribeLink({
+        mailbox: member.email,
+        listId: scope.topicId,
+      }).pipe(Effect.orDie);
 
       // Rendered before the claim too, so a copy this member's values break is an ordinary skip.
       const rendered = yield* Cache.get(copies, variant).pipe(

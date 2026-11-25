@@ -206,6 +206,7 @@ export const unusedAudience: AudienceOperations = {
   deleteContact: () => notExercised("AudienceStore", "deleteContact"),
   createList: () => notExercised("AudienceStore", "createList"),
   getList: () => notExercised("AudienceStore", "getList"),
+  getTopic: () => notExercised("AudienceStore", "getTopic"),
   listLists: () => notExercised("AudienceStore", "listLists"),
   renameList: () => notExercised("AudienceStore", "renameList"),
   deleteList: () => notExercised("AudienceStore", "deleteList"),

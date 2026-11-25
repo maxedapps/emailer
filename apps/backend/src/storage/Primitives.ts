@@ -129,7 +129,27 @@ export const readPrimitives = (operations: Pick<TableOperations, "getItem">) => 
       .getItem({ Key: key, ConsistentRead: true })
       .pipe(Effect.timeout(operationTimeout), Effect.mapError(storageUnavailable(operationId)));
 
-  return { readItem } as const;
+  /**
+   * Some top-level attributes of an item, eventually consistent: for attributes that never change
+   * once written, at half a strong read's cost. The names go through placeholders, so a reserved
+   * word reads like any other.
+   */
+  const readAttributes = (
+    operationId: string,
+    key: AWS.DynamoDB.GetItemRequest["Key"],
+    attributes: ReadonlyArray<string>,
+  ) =>
+    operations
+      .getItem({
+        Key: key,
+        ProjectionExpression: attributes.map((_, index) => `#a${index}`).join(", "),
+        ExpressionAttributeNames: Object.fromEntries(
+          attributes.map((name, index) => [`#a${index}`, name]),
+        ),
+      })
+      .pipe(Effect.timeout(operationTimeout), Effect.mapError(storageUnavailable(operationId)));
+
+  return { readItem, readAttributes } as const;
 };
 
 export type ReadPrimitives = ReturnType<typeof readPrimitives>;

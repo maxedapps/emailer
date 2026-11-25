@@ -14,13 +14,36 @@ const listsCreate = Command.make(
       Flag.withDescription("The list's name"),
       Flag.withSchema(Schemas.EntityName),
     ),
+    category: Flag.Literals("category", Schemas.ListCategory.literals).pipe(
+      Flag.withDescription(
+        "A topic of this category: marketing (all-marketing opt-outs cover it), product or service",
+      ),
+      Flag.optional,
+    ),
+    topic: Flag.String("topic").pipe(
+      Flag.withDescription("A segment of this topic: unsubscribing from its mail leaves the topic"),
+      Flag.withSchema(Schemas.EntityId),
+      Flag.optional,
+    ),
   },
   Effect.fn(function* (input) {
-    yield* report(
-      yield* withClient((client) => client.lists.create({ payload: { name: input.name } })),
-    );
+    // What an unsubscribe from the list's mail leaves is decided once, so it is never a default.
+    const kind =
+      Option.isSome(input.category) && Option.isNone(input.topic)
+        ? { kind: "topic" as const, category: input.category.value }
+        : Option.isSome(input.topic) && Option.isNone(input.category)
+          ? { kind: "segment" as const, topicId: input.topic.value }
+          : undefined;
+
+    if (kind === undefined) {
+      return yield* refuse("Pass exactly one of --category <category> and --topic <listId>");
+    }
+
+    const payload: Schemas.CreateListPayload = { name: input.name, ...kind };
+
+    yield* report(yield* withClient((client) => client.lists.create({ payload })));
   }),
-).pipe(Command.withDescription("Create a list"));
+).pipe(Command.withDescription("Create a topic, or a segment of one"));
 
 const listsGet = Command.make(
   "get",

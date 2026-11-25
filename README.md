@@ -12,7 +12,7 @@ Self-hosted marketing email over Amazon SES. Deploy it to your own AWS account, 
 - **Drafting:** preview links that open on any device, the copy one contact would get, `[Test]` copies to up to 20 addresses, and a dry run that renders every recipient without sending.
 - **Delivery:** send now or schedule for later; cancel a pending send and resume a paused one.
 - **Sign-ups:** an API for your website's newsletter form or account settings, with double or single opt-in per key, consent or existing-customer evidence, a status read and an opt-out endpoint for the site's own unsubscribe links, reached with scoped keys ([Sign-ups from your website](#sign-ups-from-your-website)).
-- **Compliance:** one-click unsubscribe (`List-Unsubscribe` and `List-Unsubscribe-Post`) that keeps the list's campaigns away, and your postal address in every message.
+- **Compliance:** one-click unsubscribe (`List-Unsubscribe` and `List-Unsubscribe-Post`) that keeps the list's topic away, an unsubscribe page that also offers to leave all marketing, and your postal address in every message.
 - **Opens:** unique and total opens per campaign and per copy, and who opened when ([Opens](#opens)).
 - **List hygiene:** bounced and complaining addresses are suppressed automatically. A campaign pauses itself when its list bounces or complains too much, and all sending stops when the whole SES account's reputation alarms fire or SES puts the account under review.
 - **Pacing:** sends stay within your SES rate and daily quota, with an optional daily cap of your own.
@@ -211,12 +211,20 @@ Every command also accepts:
 - `--log-level <level>`: how much diagnostic output to write to stderr.
 - `--completions <bash|zsh|fish|sh>`: prints a completion script for a command named `emailer`, e.g. an alias for `pnpm emailer`.
 
+### Topics and segments
+
+Every list is a **topic** or a **segment** of one, fixed when it is created ([ADR-0048](.adr/0048-topics-segments-and-all-marketing-opt-out.md)):
+
+- A **topic** is a lasting kind of mail, such as a newsletter, a product's updates or account notices. Its `--category` is `marketing` (promotion), `product` (news about a product the address uses or bought) or `service` (account and transactional notices).
+- A **segment** is a list built for some sends of one topic (`--topic <listId>`), and takes that topic's category. An unsubscribe from a segment's mail leaves its topic, so every other segment of the topic stops mailing the address too. A sign-up to a segment never brings back an address that left its topic: it answers **409** `AddressOptedOut`.
+- The unsubscribe page offers **"Unsubscribe from all marketing"** beside "Unsubscribe me": it leaves the link's topic and every marketing topic, including ones created later, and never a product or service topic. A later consent sign-up to a topic brings the address back to that topic only.
+
 ### Your first campaign
 
 1. Create a list and note the `id` it prints:
 
    ```sh
-   pnpm emailer lists create --name "Readers"
+   pnpm emailer lists create --name "Readers" --category marketing
    ```
 
 2. Put your contacts in a JSON file outside this repository, so their addresses never end up in a commit. `name` and `attributes` are optional:
@@ -359,17 +367,17 @@ Each command below is run as `pnpm emailer <command>`. `[…]` marks an optional
 
 **Lists**
 
-| Command                                                                                      | What it does                                                                                                           |
-| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `lists create --name <name>`                                                                 | Create a list                                                                                                          |
-| `lists get <listId>`                                                                         | Show a list                                                                                                            |
-| `lists list [--limit <n>] [--cursor <cursor>]`                                               | List lists in the order they were created                                                                              |
-| `lists members <listId> [--limit <n>] [--cursor <cursor>]`                                   | List a list's contacts                                                                                                 |
-| `lists rename <listId> --name <name>`                                                        | Rename a list                                                                                                          |
-| `lists add-contact <listId> <contactId>`                                                     | Add a contact to a list; repeating it changes nothing                                                                  |
-| `lists remove-contact <listId> <contactId>`                                                  | Remove a contact from a list; repeating it changes nothing                                                             |
-| `lists import <listId> --file <file> [--basis <basis> --source <source> [--wording <text>]]` | Create or find the contacts in a JSON or CSV file and add them to the list, recording the evidence for each new member |
-| `lists delete <listId>`                                                                      | Delete a list and its memberships; its contacts stay                                                                   |
+| Command                                                                                      | What it does                                                                                                                              |
+| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `lists create --name <name> (--category <category> \| --topic <listId>)`                     | Create a topic of a category (`marketing`, `product` or `service`), or a segment of a topic ([Topics and segments](#topics-and-segments)) |
+| `lists get <listId>`                                                                         | Show a list                                                                                                                               |
+| `lists list [--limit <n>] [--cursor <cursor>]`                                               | List lists in the order they were created                                                                                                 |
+| `lists members <listId> [--limit <n>] [--cursor <cursor>]`                                   | List a list's contacts                                                                                                                    |
+| `lists rename <listId> --name <name>`                                                        | Rename a list                                                                                                                             |
+| `lists add-contact <listId> <contactId>`                                                     | Add a contact to a list; repeating it changes nothing                                                                                     |
+| `lists remove-contact <listId> <contactId>`                                                  | Remove a contact from a list; repeating it changes nothing                                                                                |
+| `lists import <listId> --file <file> [--basis <basis> --source <source> [--wording <text>]]` | Create or find the contacts in a JSON or CSV file and add them to the list, recording the evidence for each new member                    |
+| `lists delete <listId>`                                                                      | Delete a list and its memberships; its contacts stay                                                                                      |
 
 **Campaigns**
 
@@ -410,7 +418,7 @@ Each command below is run as `pnpm emailer <command>`. `[…]` marks an optional
 
 ### What commands print
 
-- **A contact:** `{ id, email, name?, attributes?, createdAt }`. **A list:** `{ id, name, createdAt }`.
+- **A contact:** `{ id, email, name?, attributes?, createdAt }`. **A list:** `{ id, name, createdAt, kind, category, topicId? }`: a topic (`kind: "topic"`) or a segment of the topic `topicId`, with its `category`.
 - **Listings:** `{ items, nextCursor? }`. Pass `nextCursor` as `--cursor` to get the next page.
 - **`lists add-contact` / `remove-contact`:** `{ listId, contactId, member }`. **Deletes:** `{ id, deleted: true }`.
 - **`lists import`:** `{ contacts: [{ email, contactId, member }] }`, one entry per imported address, in file order.
@@ -427,14 +435,14 @@ Each command below is run as `pnpm emailer <command>`. `[…]` marks an optional
   - `uncertain`: SES's answer was lost.
 - **`campaigns preview`:** `{ url, expiresAt }`; with `--as`, `{ copy, subject, text, html? }`.
 - **`campaigns check`:** `{ members, filteredOut, skipped, rendered, failures, fallbacks, oddValues, showOne }`. `skipped` counts `unsubscribed`, `suppressed` and `bouncing`; `rendered` counts per copy; `failures` lists `{ email, copy, message }`; `fallbacks` maps `"<copy>: contact.<field>"` to the addresses it falls back for; `oddValues` lists `{ email, copy, field, problem }`; `showOne` is the command that shows one recipient's copy.
-- **`addresses status` / `unsuppress`:** `{ email, status, optOuts, leftAllLists, rejoined, suppression?, transientBounces, consents, pending, accountSuppression }`.
-  - `status` is the mailbox's: `mailable`, `suppressed` or `bouncing`. `optOuts` lists the lists the address left; their campaigns don't mail it, whatever `status` says. `leftAllLists` marks an address that opted out while an opt-out still covered every list: no list mails it but those in `rejoined`, which it joined again on consent.
+- **`addresses status` / `unsuppress`:** `{ email, status, optOuts, leftAllLists, rejoined, leftAllMarketing, rejoinedMarketing, suppression?, transientBounces, consents, pending, accountSuppression }`.
+  - `status` is the mailbox's: `mailable`, `suppressed` or `bouncing`. `optOuts` lists the topics the address left; no campaign to them or their segments mails it, whatever `status` says. `leftAllLists` marks an address that opted out while an opt-out still covered every list: no list mails it but the topics in `rejoined`, which it joined again on consent. `leftAllMarketing` marks one that left all marketing: no marketing topic or segment mails it but the topics in `rejoinedMarketing`.
   - `consents` holds one record per opt-in: a confirmed double opt-in as `{ listId, source, wording, ip?, requestedAt, confirmedAt, confirmIp }`, a single opt-in or an import on consent as `{ listId, source, wording, ip?, subscribedAt }`, an existing customer as `{ basis: "existingCustomer", listId, source, wording, ip?, subscribedAt }`, an account holder as `{ basis: "accountHolder", listId, source, ip?, subscribedAt }`. `pending` holds the sign-ups still waiting for confirmation: `{ listId, requestedAt, expiresAt }`.
 - **`keys create`:** `{ id, name, lists, confirmUrl, createdAt, key }`, without `confirmUrl` for a single opt-in key. `keys list` prints the same without `key`. **`keys revoke`:** `{ id, revoked: true }`.
 - **A failure** goes to stderr as the error the API answered, named by its `_tag`, and the command exits non-zero:
   - **400** for a request the contract refuses, including a value over a limit below;
   - **401** `Unauthorized` for a missing or wrong API token;
-  - **404** `ContactNotFound` (also for an `--as` address no contact holds), `ListNotFound`, `CampaignNotFound`, `VariantNotFound` or `ApiKeyNotFound`;
+  - **404** `ContactNotFound` (also for an `--as` address no contact holds), `ListNotFound`, `TopicNotFound` (a segment's `--topic` names no topic), `CampaignNotFound`, `VariantNotFound` or `ApiKeyNotFound`;
   - **409** for a conflict: `EmailAlreadyUsed`, `AddressOptedOut`, `ContactChanged`, `DraftChanged`, `CampaignStateConflict` or `SendAtNotInFuture`;
   - **422** `InvalidTemplate` for a template a draft or variant cannot be saved with, `RenderFailed` when a preview or test cannot render the copy for its contact, `TooManyAttributes` when a merge would leave a contact with more than 20 attributes, `TooManyVariants` when a campaign already has 50 variants, or `SplitOverfull` when the percents would add up to more than 100;
   - **503** when sending is halted (`SendingPaused`) or a dependency is unavailable: `StorageUnavailable`, `EmailServiceUnavailable`, `QueueUnavailable`, `SchedulerUnavailable` or `AlarmsUnavailable`, each naming the `operation` and the `failure`.
@@ -465,7 +473,7 @@ Each command below is run as `pnpm emailer <command>`. `[…]` marks an optional
 - `lists import` sends the file 20 contacts per call, 4 calls at a time: about 250 contacts a second into one list, near the most DynamoDB takes for one list without throttling. A call that fails in transit, times out or answers 408, 429 or 5xx is sent again for about two minutes. Progress goes to stderr every 1,000 contacts. If the import stops, stderr says how many contacts went in; running the same file again completes it.
 - A `.csv` file is read as CSV. The header's `email` and `name` columns match in any case, and every other column becomes an attribute named by its header, so delete export columns you don't want first. Empty cells are left out. A missing `email` column or a column named twice is rejected, and a row that fails the checks is named by its line.
 - `--filter` keeps members whose attributes equal every `key=value` (AND). Omit it for the whole list. Members that don't match are left out entirely and are not counted in `skipped`.
-- An opt-out keeps its own list's campaigns away ([ADR-0045](.adr/0045-per-list-opt-outs-legal-bases-and-status-read.md)): a campaign's unsubscribe link records the campaign's list as left, and from then on no campaign or test send to that list mails the address; other lists still do. An opt-out recorded before that rule (prod, 25 Nov 2026) covers every list, existing and future, as it promised ([ADR-0047](.adr/0047-old-opt-outs-cover-every-list.md)); the address's own consent to one list brings it back onto that list only. An opt-out holds the address, not the contact, so deleting the contact and creating another at the same address does not make it mailable there. While an address has an opt-out from any list or left them all, moving its contact onto a different address answers **409** `AddressOptedOut`. Imports and the CLI never lift an opt-out; only the address's own sign-up to that list on consent does: a confirmed double opt-in, or a single opt-in sign-up. An existing customer's or account holder's sign-up never does.
+- An opt-out keeps its own topic's campaigns away ([ADR-0045](.adr/0045-per-list-opt-outs-legal-bases-and-status-read.md), [ADR-0048](.adr/0048-topics-segments-and-all-marketing-opt-out.md)): a campaign's unsubscribe link records the topic of the campaign's list as left, and from then on no campaign or test send to that topic or any segment of it mails the address; other topics still do. An opt-out recorded before ADR-0045 (prod, 25 Nov 2026) covers every list, existing and future, as it promised ([ADR-0047](.adr/0047-old-opt-outs-cover-every-list.md)); the address's own consent to one topic brings it back onto that topic only. An opt-out holds the address, not the contact, so deleting the contact and creating another at the same address does not make it mailable there. While an address has an opt-out from any list or left them all, moving its contact onto a different address answers **409** `AddressOptedOut`. Imports and the CLI never lift an opt-out; only the address's own sign-up to that list on consent does: a confirmed double opt-in, or a single opt-in sign-up. An existing customer's or account holder's sign-up never does.
 - `lists import` with evidence records it for each contact the import newly adds to the list ([ADR-0046](.adr/0046-account-holder-basis-and-explicit-import-basis.md)). The basis is always named: `--basis consent` or `existingCustomer` with `--source` and `--wording`, or `accountHolder` with `--source` only; any other mix is refused before a request. A contact already on the list gets none, so running the file again records nothing new.
 - `addresses unsuppress` clears local suppression, the transient-bounce window and the SES **account** suppression list (one list per account and Region, shared with every other sender there). Redrive failed feedback first (see [Operate](#operate)): older feedback processed after the clear can restore the suppression or the transient-bounce window. SES stores suppression entries case-sensitively, so pass the address in the case SES stored it: as the contact holds it (`contacts by-email` shows it) or as `aws sesv2 list-suppressed-destinations` lists it. `addresses status` echoes the address you pass, so another case shows no account entry rather than an error. It never clears an opt-out.
 - Deleting a contact removes it from every list; deleting a list removes every membership in it. Neither deletes the other side. A delete that times out on a large list is safe to repeat.
@@ -582,7 +590,7 @@ For the unsubscribe links in mail your site sends itself: any key, of either mod
 | 403    | `Forbidden`          | The list is not one of the key's     |
 | 503    | `StorageUnavailable` | Try again later                      |
 
-It is the same opt-out as a campaign's unsubscribe link: it keeps that list's campaigns from mailing the address, whether or not it was a member and even after an import adds it again, and only the address's own sign-up to that list on consent makes it mailable there again. Repeating it changes nothing and still answers 204.
+It is the same opt-out as a campaign's unsubscribe link: it keeps the list's topic, and every segment of it, from mailing the address, whether or not it was a member and even after an import adds it again, and only the address's own sign-up to that topic on consent makes it mailable there again. Repeating it changes nothing and still answers 204.
 
 ### Status: `POST /subscriptions/status`
 
@@ -605,7 +613,7 @@ For a signed-in user's own settings page: where an address stands with one of th
 Create the list and its key once, with the CLI against the deployment the site uses:
 
 ```sh
-pnpm emailer lists create --name "Waitlist"                                        # prints its id: the listId
+pnpm emailer lists create --name "Waitlist" --category marketing                   # prints its id: the listId
 pnpm emailer keys create --name "Waitlist site" --list <listId> --single-opt-in  # prints the key, once
 ```
 

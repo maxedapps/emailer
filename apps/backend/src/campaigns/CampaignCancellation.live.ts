@@ -50,7 +50,9 @@ const importSimulatorContacts = (
 
 const createSimulatorCampaign = (client: EmailerClient, runId: string, name: string, members = 2) =>
   Effect.gen(function* () {
-    const list = yield* client.lists.create({ payload: { name: `${name}-${runId}` } });
+    const list = yield* client.lists.create({
+      payload: { name: `${name}-${runId}`, kind: "topic", category: "marketing" },
+    });
 
     yield* importSimulatorContacts(client, list.id, runId, members);
 
@@ -67,7 +69,7 @@ const createSimulatorCampaign = (client: EmailerClient, runId: string, name: str
 
 const requireMembers = (storage: LiveStorage, listId: string) =>
   Effect.gen(function* () {
-    const listed = yield* storage.listMembers(listId, 25, undefined);
+    const { page: listed } = yield* storage.listMembers(listId, 25, undefined);
 
     if (listed.items[0] === undefined) {
       throw new Error(`list ${listId} has no members`);

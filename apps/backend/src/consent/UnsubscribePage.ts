@@ -1,5 +1,5 @@
 import { Duration, Effect, Layer, Option } from "effect";
-import { HttpRouter, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { functionServicesLayer, lambdaBasics } from "../Lambda.ts";
 import { respondingToFailures } from "../Reporting.ts";
@@ -27,18 +27,28 @@ ${body}
 </html>
 `;
 
-// The form posts to the current URL, so the token is never interpolated into
-// markup and HTML escaping never enters the picture.
+// Each form posts to the current path, the broader one with its scope as the query, so the token
+// is never interpolated into markup and HTML escaping never enters the picture. The one-click
+// POST a mail provider makes carries no query, so it leaves this list's topic only (ADR-0048).
 const confirmation = HttpServerResponse.html(
   page(
     "Unsubscribe",
     `<p>Confirm that you no longer want to receive emails from this list.</p>
-<form method="post"><button type="submit">Unsubscribe me</button></form>`,
+<form method="post"><button type="submit">Unsubscribe me</button></form>
+<p>Or stop all marketing emails from us, including lists you have not joined yet.</p>
+<form method="post" action="?scope=marketing"><button type="submit">Unsubscribe from all marketing</button></form>`,
   ),
 );
 
 const confirmed = HttpServerResponse.html(
   page("You are unsubscribed", "<p>You will not receive emails from this list again.</p>"),
+);
+
+const confirmedAllMarketing = HttpServerResponse.html(
+  page(
+    "You are unsubscribed",
+    "<p>You will not receive marketing emails from us, or emails from this list, again.</p>",
+  ),
 );
 
 const notFound = HttpServerResponse.text(page("Link not valid", "<p>This link is not valid.</p>"), {
@@ -83,10 +93,13 @@ const recordOptOut = HttpRouter.add(
       return notFound;
     }
 
-    // The token named the mailbox and the list, so there is nothing left to
-    // resolve. No contact is read, which is why no concurrent edit or deletion
+    // The token named the mailbox and the list; only the list's topic is
+    // resolved. No contact is read, which is why no concurrent edit or deletion
     // can change where this opt-out lands or make the link stop working.
-    yield* storage.optOut({ email: presented.value.mailbox, listId: presented.value.listId });
+    const optOut = { email: presented.value.mailbox, listId: presented.value.listId };
+    const allMarketing = (yield* HttpServerRequest.ParsedSearchParams)["scope"] === "marketing";
+
+    yield* allMarketing ? storage.optOutOfMarketing(optOut) : storage.optOut(optOut);
 
     // The mailbox is in the payload, so it is what must not be logged.
     yield* Effect.logInfo("unsubscribe honoured");
@@ -97,7 +110,7 @@ const recordOptOut = HttpRouter.add(
     // transient fault into a permanent one on the single interaction the
     // recipient gets. A failure reaches the boundary instead, which reports it
     // without the mailbox and answers an empty 500.
-    return confirmed;
+    return allMarketing ? confirmedAllMarketing : confirmed;
   }),
 );
 

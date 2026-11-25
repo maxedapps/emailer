@@ -147,7 +147,13 @@ const fixture = (scenario: Scenario = {}) => {
       ...unusedAudience,
       getList: (id) =>
         lists.has(id)
-          ? Effect.succeed({ id, name: "Readers", createdAt: "2026-09-11T09:00:00.000Z" })
+          ? Effect.succeed({
+              id,
+              name: "Readers",
+              createdAt: "2026-09-11T09:00:00.000Z",
+              kind: "topic" as const,
+              category: "marketing" as const,
+            })
           : Effect.fail(new Errors.ListNotFound()),
     }),
     Layer.succeed(CampaignStore)({

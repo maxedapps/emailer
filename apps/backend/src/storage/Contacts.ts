@@ -329,8 +329,8 @@ export const contactOperations = (
         ? []
         : [
             {
-              // The address being left must not be opted out of any list, or of all of them
-              // (ADR-0047). An opted-out address is one that delivered mail and whose owner acted
+              // The address being left must not be opted out of any topic, of all lists
+              // (ADR-0047) or of all marketing (ADR-0048). An opted-out address is one that delivered mail and whose owner acted
               // on it, so leaving it is never a typo correction: it is a move to a different
               // mailbox, the one way an opt-out could otherwise be escaped. Checked in the
               // transaction rather than read first, so an opt-out landing mid-update cannot slip
@@ -340,7 +340,7 @@ export const contactOperations = (
                 Table: tableLogicalId,
                 Key: addressKey(current.email),
                 ConditionExpression:
-                  "attribute_not_exists(optOuts) AND attribute_not_exists(leftAllLists)",
+                  "attribute_not_exists(optOuts) AND attribute_not_exists(leftAllLists) AND attribute_not_exists(leftAllMarketing)",
               },
               refused: () => new AddressOptedOut({ email: current.email }),
             },

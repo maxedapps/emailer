@@ -18,6 +18,7 @@ import {
 import type { Table } from "./Testing.ts";
 
 import type { AddressOptOut, AddressSuppression } from "./Addresses.ts";
+import type { OptOutScope } from "./Lists.ts";
 
 const operationsFor = (table: Table) => {
   const primitives = primitivesFor(table);
@@ -51,6 +52,17 @@ const optOut: AddressOptOut = { email: "User@Example.com", listId };
 const otherListId = "0195f0a0-1111-4222-8333-44444444209e";
 
 const thirdListId = "0195f0a0-1111-4222-8333-44444444309e";
+
+const marketing = (topicId: string): OptOutScope => ({ topicId, category: "marketing" });
+
+const listKey = (id: string) => ({ pk: { S: `LIST#${id}` }, sk: { S: "META" } });
+
+/** The one read an opt-out makes: the list's topic, eventually consistent (ADR-0048). */
+const topicRead = (id: string) => ({
+  Key: listKey(id),
+  ProjectionExpression: "#a0, #a1",
+  ExpressionAttributeNames: { "#a0": "v", "#a1": "topicId" },
+});
 
 const now = Date.parse("2026-09-15T00:00:00.000Z");
 
@@ -149,32 +161,103 @@ describe("addTransientBounce", () => {
 });
 
 describe("optOut", () => {
-  it.effect("adds the list to the mailbox's opt-outs in one update and names no contact", () =>
+  it.effect("adds a topic to the mailbox's opt-outs in one update and names no contact", () =>
     Effect.gen(function* () {
-      const table = scriptedTable({ updateItem: [succeeded] });
+      const table = scriptedTable({
+        getItem: [Effect.succeed({ Item: { v: { N: "1" } } })],
+        updateItem: [succeeded],
+      });
 
       yield* operationsFor(table).optOut(optOut);
 
+      expect(table.getItemRequests).toStrictEqual([topicRead(listId)]);
       expect(table.updateItemRequests).toStrictEqual([
         {
           Key: key,
           UpdateExpression:
-            "SET v = if_not_exists(v, :v), email = if_not_exists(email, :email) ADD optOuts :list",
-          ExpressionAttributeValues: { ...stampValues, ":list": { SS: [listId] } },
+            "SET v = if_not_exists(v, :v), email = if_not_exists(email, :email) ADD optOuts :topic",
+          ExpressionAttributeValues: { ...stampValues, ":topic": { SS: [listId] } },
         },
       ]);
     }),
   );
 
+  // ADR-0048: a segment is the operator's selection from its topic, so leaving it leaves the topic.
+  it.effect("records an opt-out from a segment's mail on its topic", () =>
+    Effect.gen(function* () {
+      const table = scriptedTable({
+        getItem: [Effect.succeed({ Item: { v: { N: "1" }, topicId: { S: listId } } })],
+        updateItem: [succeeded],
+      });
+
+      yield* operationsFor(table).optOut({ ...optOut, listId: otherListId });
+
+      expect(table.getItemRequests).toStrictEqual([topicRead(otherListId)]);
+      expect(table.updateItemRequests[0]?.ExpressionAttributeValues).toMatchObject({
+        ":topic": { SS: [listId] },
+      });
+    }),
+  );
+
+  // A link outlives its list: the opt-out still keeps the ID's campaigns away.
+  it.effect("records an opt-out from a list since deleted on its own ID", () =>
+    Effect.gen(function* () {
+      const table = scriptedTable({ getItem: [succeeded], updateItem: [succeeded] });
+
+      yield* operationsFor(table).optOut(optOut);
+
+      expect(table.updateItemRequests[0]?.ExpressionAttributeValues).toMatchObject({
+        ":topic": { SS: [listId] },
+      });
+    }),
+  );
+
   it.effect("still reports a provider that is unavailable", () =>
     Effect.gen(function* () {
-      const table = scriptedTable({ updateItem: [Effect.fail(serverError)] });
+      const table = scriptedTable({ getItem: [succeeded], updateItem: [Effect.fail(serverError)] });
 
       const failure = yield* Effect.flip(operationsFor(table).optOut(optOut));
 
       expect(failure).toBeInstanceOf(Errors.StorageUnavailable);
       expect(failure).toMatchObject({ operation: "optOut" });
     }),
+  );
+
+  it.effect("writes nothing when the list's topic cannot be read", () =>
+    Effect.gen(function* () {
+      const table = scriptedTable({ getItem: [Effect.fail(serverError)] });
+
+      const failure = yield* Effect.flip(operationsFor(table).optOut(optOut));
+
+      expect(failure).toMatchObject({ operation: "topicOf" });
+      expect(table.updateItemRequests).toStrictEqual([]);
+    }),
+  );
+});
+
+describe("optOutOfMarketing", () => {
+  it.effect(
+    "leaves the link's topic and all marketing in one update, dropping earlier rejoins",
+    () =>
+      Effect.gen(function* () {
+        const table = scriptedTable({ getItem: [succeeded], updateItem: [succeeded] });
+
+        yield* operationsFor(table).optOutOfMarketing(optOut);
+
+        expect(table.getItemRequests).toStrictEqual([topicRead(listId)]);
+        expect(table.updateItemRequests).toStrictEqual([
+          {
+            Key: key,
+            UpdateExpression:
+              "SET v = if_not_exists(v, :v), email = if_not_exists(email, :email), leftAllMarketing = :left REMOVE rejoinedMarketing ADD optOuts :topic",
+            ExpressionAttributeValues: {
+              ...stampValues,
+              ":left": { BOOL: true },
+              ":topic": { SS: [listId] },
+            },
+          },
+        ]);
+      }),
   );
 });
 
@@ -183,7 +266,7 @@ describe("addressStatus", () => {
     Effect.gen(function* () {
       const table = holding(stored(optedOut));
 
-      expect(yield* operationsFor(table).addressStatus("User@Example.com", listId)).toBe(
+      expect(yield* operationsFor(table).addressStatus("User@Example.com", marketing(listId))).toBe(
         "unsubscribed",
       );
       expect(table.getItemRequests).toStrictEqual([{ Key: key, ConsistentRead: true }]);
@@ -194,7 +277,10 @@ describe("addressStatus", () => {
   it.effect("reports an address that left another list only as mailable", () =>
     Effect.gen(function* () {
       expect(
-        yield* operationsFor(holding(stored(optedOut))).addressStatus(email, otherListId),
+        yield* operationsFor(holding(stored(optedOut))).addressStatus(
+          email,
+          marketing(otherListId),
+        ),
       ).toBe("mailable");
     }),
   );
@@ -211,7 +297,7 @@ describe("addressStatus", () => {
         });
 
         const statusOn = (list: string) =>
-          operationsFor(holding(leftAll)).addressStatus(email, list);
+          operationsFor(holding(leftAll)).addressStatus(email, marketing(list));
 
         expect(yield* statusOn(listId)).toBe("unsubscribed");
         expect(yield* statusOn(thirdListId)).toBe("unsubscribed");
@@ -225,14 +311,54 @@ describe("addressStatus", () => {
         stored({ ...optedOut, leftAllLists: { BOOL: true }, rejoined: { SS: [listId] } }),
       );
 
-      expect(yield* operationsFor(table).addressStatus(email, listId)).toBe("unsubscribed");
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe(
+        "unsubscribed",
+      );
+    }),
+  );
+
+  // ADR-0048: leaving all marketing keeps every marketing topic away, one made later too, but no
+  // product or service topic, and none the address joined again by consent since.
+  it.effect("reports an address that left all marketing as unsubscribed from marketing only", () =>
+    Effect.gen(function* () {
+      const leftMarketing = stored({
+        leftAllMarketing: { BOOL: true },
+        rejoinedMarketing: { SS: [otherListId] },
+      });
+
+      const statusOn = (scope: OptOutScope) =>
+        operationsFor(holding(leftMarketing)).addressStatus(email, scope);
+
+      expect(yield* statusOn(marketing(listId))).toBe("unsubscribed");
+      expect(yield* statusOn(marketing(otherListId))).toBe("mailable");
+      expect(yield* statusOn({ topicId: thirdListId, category: "product" })).toBe("mailable");
+      expect(yield* statusOn({ topicId: thirdListId, category: "service" })).toBe("mailable");
+    }),
+  );
+
+  it.effect("keeps a topic opted out of one by one away after a marketing rejoin", () =>
+    Effect.gen(function* () {
+      const table = holding(
+        stored({
+          ...optedOut,
+          leftAllMarketing: { BOOL: true },
+          rejoinedMarketing: { SS: [listId] },
+        }),
+      );
+
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe(
+        "unsubscribed",
+      );
     }),
   );
 
   it.effect("reports a mailbox nothing was ever recorded for as mailable", () =>
     Effect.gen(function* () {
       expect(
-        yield* operationsFor(scriptedTable({ getItem: [succeeded] })).addressStatus(email, listId),
+        yield* operationsFor(scriptedTable({ getItem: [succeeded] })).addressStatus(
+          email,
+          marketing(listId),
+        ),
       ).toBe("mailable");
     }),
   );
@@ -241,7 +367,9 @@ describe("addressStatus", () => {
     Effect.gen(function* () {
       const table = holding(stored({ ...optedOut, ...suppressed, ...bounces(bounce(now, "a")) }));
 
-      expect(yield* operationsFor(table).addressStatus(email, listId)).toBe("unsubscribed");
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe(
+        "unsubscribed",
+      );
     }),
   );
 
@@ -260,7 +388,9 @@ describe("addressStatus", () => {
         }),
       );
 
-      expect(yield* operationsFor(table).addressStatus(email, listId)).toBe("suppressed");
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe(
+        "suppressed",
+      );
     }),
   );
 
@@ -272,7 +402,7 @@ describe("addressStatus", () => {
         stored(bounces(bounce(now, "a"), bounce(now - day, "b"), bounce(now - 30 * day, "c"))),
       );
 
-      expect(yield* operationsFor(table).addressStatus(email, listId)).toBe("bouncing");
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe("bouncing");
     }),
   );
 
@@ -290,7 +420,7 @@ describe("addressStatus", () => {
         ),
       );
 
-      expect(yield* operationsFor(table).addressStatus(email, listId)).toBe("mailable");
+      expect(yield* operationsFor(table).addressStatus(email, marketing(listId))).toBe("mailable");
     }),
   );
 
@@ -298,7 +428,9 @@ describe("addressStatus", () => {
     Effect.gen(function* () {
       const table = scriptedTable({ getItem: [Effect.fail(serverError)] });
 
-      const failure = yield* Effect.flip(operationsFor(table).addressStatus(email, listId));
+      const failure = yield* Effect.flip(
+        operationsFor(table).addressStatus(email, marketing(listId)),
+      );
 
       expect(failure).toBeInstanceOf(Errors.StorageUnavailable);
       expect(failure).toMatchObject({ operation: "addressStatus" });
@@ -382,6 +514,8 @@ describe("addressRecord", () => {
           optOuts: [listId],
           leftAllLists: false,
           rejoined: [],
+          leftAllMarketing: false,
+          rejoinedMarketing: [],
           suppression: { reason: "bounce", suppressedAt: createdAt, bounceSubType: "General" },
           transientBounces: occurrences,
           consents: [consent, directConsent, accountHolder],
@@ -420,6 +554,29 @@ describe("addressRecord", () => {
         optOuts: [listId],
         leftAllLists: true,
         rejoined: [otherListId],
+        leftAllMarketing: false,
+        rejoinedMarketing: [],
+      });
+    }),
+  );
+
+  it.effect("reports an address that left all marketing and the topics it rejoined since", () =>
+    Effect.gen(function* () {
+      const table = scriptedTable({
+        query: [
+          Effect.succeed({
+            Items: [
+              stored({ leftAllMarketing: { BOOL: true }, rejoinedMarketing: { SS: [listId] } }),
+            ],
+          }),
+        ],
+      });
+
+      expect(yield* operationsFor(table).addressRecord(email)).toMatchObject({
+        optOuts: [],
+        leftAllLists: false,
+        leftAllMarketing: true,
+        rejoinedMarketing: [listId],
       });
     }),
   );
@@ -434,6 +591,8 @@ describe("addressRecord", () => {
         optOuts: [],
         leftAllLists: false,
         rejoined: [],
+        leftAllMarketing: false,
+        rejoinedMarketing: [],
         transientBounces: [],
         consents: [],
         pending: [],

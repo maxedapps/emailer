@@ -26,24 +26,26 @@ const configuration = Layer.succeed(ConfigProvider.ConfigProvider)(
 
 interface Store {
   readonly operations: UnsubscribeStore["Service"];
-  readonly written: Array<AddressOptOut>;
+  /** Each opt-out, with how far it reaches: the link's topic, or all marketing as well. */
+  readonly written: Array<AddressOptOut & { readonly scope: "topic" | "marketing" }>;
 }
 
 const storeWith = (writeFails = false): Store => {
-  const written: Array<AddressOptOut> = [];
+  const written: Store["written"] = [];
 
-  // The whole capability, stated in full, because the whole capability is one
-  // update. There is no contact read to stub out and none to reach:
-  // the service the handler is given does not have one.
+  const writing = (operation: string, scope: "topic" | "marketing") => (entry: AddressOptOut) =>
+    writeFails
+      ? Effect.fail(new StorageUnavailable({ operation, failure: "InternalServerError" }))
+      : Effect.sync(() => {
+          written.push({ ...entry, scope });
+        });
+
+  // The whole capability, stated in full, because the whole capability is two updates of one
+  // address item. There is no contact read to stub out and none to reach: the service the handler
+  // is given does not have one.
   const operations: UnsubscribeStore["Service"] = {
-    optOut: (entry) =>
-      writeFails
-        ? Effect.fail(
-            new StorageUnavailable({ operation: "optOut", failure: "InternalServerError" }),
-          )
-        : Effect.sync(() => {
-            written.push(entry);
-          }),
+    optOut: writing("optOut", "topic"),
+    optOutOfMarketing: writing("optOutOfMarketing", "marketing"),
   };
 
   return { operations, written };
@@ -79,9 +81,10 @@ const responding = (
   method: string,
   token: string = validToken,
   init: RequestInit = {},
+  query = "",
 ) =>
   Effect.flatMap(handlerFor(store), (handler) =>
-    ask(handler, new Request(`${baseUrl}/unsubscribe/${token}`, { method, ...init })),
+    ask(handler, new Request(`${baseUrl}/unsubscribe/${token}${query}`, { method, ...init })),
   );
 
 const bodyOf = (response: Response) => Effect.promise(() => response.text());
@@ -101,13 +104,16 @@ describe("GET /unsubscribe/:token", () => {
       }),
   );
 
-  it.effect("posts the confirmation to the current URL rather than interpolating the token", () =>
+  // ADR-0048: the second form reaches every marketing topic, the first only this list's.
+  it.effect("posts both forms to the current URL rather than interpolating the token", () =>
     Effect.gen(function* () {
       const body = yield* bodyOf(yield* responding(storeWith(), "GET"));
 
       expect(body).toContain("no longer want to receive emails from this list");
-      expect(body).toContain('method="post"');
-      expect(body).not.toContain("action=");
+      expect(body).toContain('<form method="post"><button type="submit">Unsubscribe me</button>');
+      expect(body).toContain(
+        '<form method="post" action="?scope=marketing"><button type="submit">Unsubscribe from all marketing</button>',
+      );
       expect(body).not.toContain(validToken);
     }),
   );
@@ -131,10 +137,26 @@ describe("POST /unsubscribe/:token", () => {
       const response = yield* responding(store, "POST");
 
       expect(response.status).toBe(200);
-      expect(store.written).toStrictEqual([{ email: "sam@example.com", listId }]);
+      expect(store.written).toStrictEqual([{ email: "sam@example.com", listId, scope: "topic" }]);
       // An opt-out keeps its own list's mail away (ADR-0045), and the page says so.
       expect(yield* bodyOf(response)).toContain(
         "You will not receive emails from this list again.",
+      );
+    }),
+  );
+
+  it.effect("leaves all marketing as well from the second form, and says so", () =>
+    Effect.gen(function* () {
+      const store = storeWith();
+
+      const response = yield* responding(store, "POST", validToken, {}, "?scope=marketing");
+
+      expect(response.status).toBe(200);
+      expect(store.written).toStrictEqual([
+        { email: "sam@example.com", listId, scope: "marketing" },
+      ]);
+      expect(yield* bodyOf(response)).toContain(
+        "You will not receive marketing emails from us, or emails from this list, again.",
       );
     }),
   );
@@ -157,7 +179,7 @@ describe("POST /unsubscribe/:token", () => {
       const response = yield* responding(store, "POST", validToken, init);
 
       expect(response.status).toBe(200);
-      expect(store.written).toHaveLength(1);
+      expect(store.written).toMatchObject([{ scope: "topic" }]);
     }),
   );
 
@@ -183,9 +205,12 @@ describe("POST /unsubscribe/:token", () => {
     }),
   );
 
-  it.effect("never claims an opt-out the write did not durably record", () =>
+  it.effect.each([
+    ["the link's topic", ""],
+    ["all marketing", "?scope=marketing"],
+  ] as const)("never claims an opt-out from %s the write did not durably record", ([, query]) =>
     Effect.gen(function* () {
-      const response = yield* responding(storeWith(true), "POST");
+      const response = yield* responding(storeWith(true), "POST", validToken, {}, query);
 
       expect(response.status).toBe(500);
       expect(yield* bodyOf(response)).not.toContain("unsubscribed");

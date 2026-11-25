@@ -1,11 +1,13 @@
 import { makeEmailerClient } from "@emailer/api/Client";
 import * as Errors from "@emailer/api/Errors";
+import * as Schemas from "@emailer/api/Schemas";
 import { Effect, Redacted, Result } from "effect";
 import { describe, expect } from "vitest";
 
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { newIdentifier } from "../Identifiers.ts";
+import { scopeOf } from "../storage/Lists.ts";
 import { mintToken } from "./Unsubscribe.ts";
 
 import {
@@ -16,6 +18,7 @@ import {
   configuration,
   contactFor,
   liveStorage,
+  marketingTopic,
   sendRows,
   sendToSimulatorList,
   simulator,
@@ -45,7 +48,10 @@ export const unsubscribeSuite = (test: LiveTest) => {
         const runId = yield* newIdentifier;
         const address = simulator("success", runId);
         const contactId = yield* contactFor(storage, address);
-        const list = yield* client.lists.create({ payload: { name: `unsub-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `unsub-${runId}`, kind: "topic", category: "marketing" },
+        });
 
         yield* client.lists.addContact({ params: { listId: list.id, contactId } });
 
@@ -73,12 +79,12 @@ export const unsubscribeSuite = (test: LiveTest) => {
         const offered = yield* optOut(HttpClientRequest.get(link));
 
         expect(offered.status).toBe(200);
-        expect(yield* storage.addressStatus(address, list.id)).toBe("mailable");
+        expect(yield* storage.addressStatus(address, scopeOf(list))).toBe("mailable");
 
         const honoured = yield* optOut(HttpClientRequest.post(link));
 
         expect(honoured.status).toBe(200);
-        expect(yield* awaitAddressStatus(storage, address, list.id, "unsubscribed")).toBe(
+        expect(yield* awaitAddressStatus(storage, address, scopeOf(list), "unsubscribed")).toBe(
           "unsubscribed",
         );
 
@@ -87,7 +93,9 @@ export const unsubscribeSuite = (test: LiveTest) => {
         expect(repeated.status).toBe(200);
 
         // ADR-0045: the opt-out keeps this list's campaigns away, and no other list's.
-        expect(yield* storage.addressStatus(address, yield* newIdentifier)).toBe("mailable");
+        expect(yield* storage.addressStatus(address, marketingTopic(yield* newIdentifier))).toBe(
+          "mailable",
+        );
 
         // Moving the contact to another mailbox would escape the opt-out, so it is refused.
         const moved = yield* Effect.result(
@@ -154,7 +162,7 @@ export const unsubscribeSuite = (test: LiveTest) => {
         );
 
         expect(refused.status).toBe(404);
-        expect(yield* storage.addressStatus(address, listId)).toBe("mailable");
+        expect(yield* storage.addressStatus(address, marketingTopic(listId))).toBe("mailable");
       }),
     );
 
@@ -184,19 +192,19 @@ export const unsubscribeSuite = (test: LiveTest) => {
 
         expect((yield* optOut(HttpClientRequest.post(link))).status).toBe(200);
 
-        expect(yield* storage.addressStatus(original, listId)).toBe("unsubscribed");
-        expect(yield* storage.addressStatus(moved, listId)).toBe("mailable");
+        expect(yield* storage.addressStatus(original, marketingTopic(listId))).toBe("unsubscribed");
+        expect(yield* storage.addressStatus(moved, marketingTopic(listId))).toBe("mailable");
 
         // Deleting the contact removes neither the consent nor the link's meaning.
         yield* storage.deleteContact(contactId);
-        expect(yield* storage.addressStatus(original, listId)).toBe("unsubscribed");
+        expect(yield* storage.addressStatus(original, marketingTopic(listId))).toBe("unsubscribed");
         expect((yield* optOut(HttpClientRequest.post(link))).status).toBe(200);
 
         // Re-imported at the original address: the consent is still there, because it was never
         // the contact's to carry.
         const reimported = yield* contactFor(storage, original);
 
-        expect(yield* storage.addressStatus(original, listId)).toBe("unsubscribed");
+        expect(yield* storage.addressStatus(original, marketingTopic(listId))).toBe("unsubscribed");
         expect(reimported).not.toBe(contactId);
 
         // ADR-0006, against the real conditional transaction: the opted-out address cannot be left
@@ -206,7 +214,86 @@ export const unsubscribeSuite = (test: LiveTest) => {
         expect(
           yield* Effect.flip(storage.updateContact(reimported, { email: elsewhere })),
         ).toStrictEqual(new Errors.AddressOptedOut({ email: original }));
-        expect(yield* storage.addressStatus(elsewhere, listId)).toBe("mailable");
+        expect(yield* storage.addressStatus(elsewhere, marketingTopic(listId))).toBe("mailable");
+      }),
+    );
+
+    /**
+     * ADR-0048 through the deployed function and its limited read: a segment's link leaves its
+     * topic, and the page's broader choice leaves every marketing topic, one made later too, and
+     * the link's own product topic, but no service topic.
+     */
+    test(
+      "leaves a segment's topic, and all marketing from the page's second form",
+      Effect.gen(function* () {
+        const settings = yield* configuration;
+        const unsubscribe = yield* unsubscribeSettings;
+        const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
+        const storage = yield* liveStorage(settings.tableName);
+        const runId = yield* newIdentifier;
+        const address = yield* uniqueAddress;
+
+        const create = (payload: Schemas.CreateListPayload) =>
+          client.lists.create({ payload: { ...payload, name: `${payload.name}-${runId}` } });
+
+        const newsletter = yield* create({ name: "topic", kind: "topic", category: "marketing" });
+        const segment = yield* create({ name: "segment", kind: "segment", topicId: newsletter.id });
+        const launch = yield* create({ name: "launch", kind: "topic", category: "marketing" });
+        const updates = yield* create({ name: "updates", kind: "topic", category: "product" });
+        const accounts = yield* create({ name: "accounts", kind: "topic", category: "service" });
+
+        expect(segment).toMatchObject({ kind: "segment", category: "marketing" });
+
+        const linkTo = (listId: string) =>
+          `${unsubscribe.baseUrl}/unsubscribe/${mintToken(unsubscribe.signingKey, { mailbox: address, listId })}`;
+
+        const status = (list: Schemas.ContactList) => storage.addressStatus(address, scopeOf(list));
+
+        expect((yield* optOut(HttpClientRequest.post(linkTo(segment.id)))).status).toBe(200);
+
+        expect(yield* status(newsletter)).toBe("unsubscribed");
+        expect(yield* status(segment)).toBe("unsubscribed");
+        expect(yield* status(launch)).toBe("mailable");
+        expect(yield* status(updates)).toBe("mailable");
+
+        const everything = yield* optOut(
+          HttpClientRequest.post(`${linkTo(updates.id)}?scope=marketing`),
+        );
+
+        expect(everything.status).toBe(200);
+
+        const later = yield* create({ name: "later", kind: "topic", category: "marketing" });
+
+        expect(yield* status(launch)).toBe("unsubscribed");
+        expect(yield* status(later)).toBe("unsubscribed");
+        expect(yield* status(updates)).toBe("unsubscribed");
+        expect(yield* status(accounts)).toBe("mailable");
+        const record = yield* storage.addressRecord(address);
+
+        expect(record.optOuts.toSorted()).toStrictEqual([newsletter.id, updates.id].toSorted());
+        expect(record).toMatchObject({ leftAllMarketing: true, rejoinedMarketing: [] });
+
+        // A later consent sign-up brings back that one topic, and no other.
+        const key = yield* client.keys.create({
+          payload: { name: `live-unsub-${runId}`, lists: [launch.id] },
+        });
+
+        const site = yield* makeEmailerClient(settings.apiUrl, Redacted.make(key.key));
+
+        const signUp = {
+          listId: launch.id,
+          email: address,
+          consent: { basis: "consent", source: "Live suite", wording: "Send me launch news." },
+          ip: "203.0.113.7",
+        } as const;
+
+        expect(yield* site.subscriptions.subscribe({ payload: signUp })).toStrictEqual(
+          Schemas.Subscribed.make({ listId: launch.id }),
+        );
+        expect(yield* status(launch)).toBe("mailable");
+        expect(yield* status(later)).toBe("unsubscribed");
+
+        yield* client.keys.revoke({ params: { id: key.id } });
       }),
     );
   });

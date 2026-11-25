@@ -39,7 +39,11 @@ export const variantsSuite = (test: LiveTest) => {
         const quota = yield* accountSendQuota;
         const timeout = campaignStateTimeout(splitMembers + 2, quota?.MaxSendRate);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `variants-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `variants-${runId}`, kind: "topic", category: "marketing" },
+        });
+
         const beginner = simulator("success", runId, 0);
         const bouncing = simulator("bounce", runId, 0);
 
@@ -168,7 +172,11 @@ export const variantsSuite = (test: LiveTest) => {
         const settings = yield* configuration;
         const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
         const runId = yield* newIdentifier;
-        const list = yield* client.lists.create({ payload: { name: `variants-full-${runId}` } });
+
+        const list = yield* client.lists.create({
+          payload: { name: `variants-full-${runId}`, kind: "topic", category: "marketing" },
+        });
+
         // At the byte limits, each still carrying the required tags.
         const text = `${"t".repeat(Schemas.maxTextBytes - textFooter.length)}${textFooter}`;
         const html = `${"h".repeat(Schemas.maxHtmlBytes - htmlFooter.length)}${htmlFooter}`;

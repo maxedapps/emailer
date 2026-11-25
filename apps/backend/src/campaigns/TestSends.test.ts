@@ -82,13 +82,24 @@ const configuration = Layer.succeed(ConfigProvider.ConfigProvider)(
   }),
 );
 
-const linkFor = (mailbox: string) =>
-  unsubscribeLink({ mailbox, listId }).pipe(Effect.provide(configuration));
+/** The link a test copy carries: it leaves the campaign list's topic (ADR-0048). */
+const linkFor = (mailbox: string, topicId = listId) =>
+  unsubscribeLink({ mailbox, listId: topicId }).pipe(Effect.provide(configuration));
+
+const topicList: Schemas.ContactList = {
+  id: listId,
+  name: "Readers",
+  createdAt: "2026-09-11T09:00:00.000Z",
+  kind: "topic",
+  category: "marketing",
+};
 
 interface Scenario {
   readonly allowance?: SendAllowance;
   readonly statuses?: ReadonlyArray<readonly [string, MailboxStatus]>;
-  readonly optOuts?: ReadonlyArray<readonly [email: string, listId: string]>;
+  readonly optOuts?: ReadonlyArray<readonly [email: string, topicId: string]>;
+  /** The campaign's list: a marketing topic unless a scenario names a segment. */
+  readonly list?: Schemas.ContactList;
   /** How SES answers each send in turn: an error, or acceptance once they run out. */
   readonly failures?: ReadonlyArray<SendError>;
   /** How long each pacing slot asks the sender to wait. */
@@ -114,6 +125,7 @@ const fixture = (scenario: Scenario = {}) => {
     NodeCrypto.layer,
     Layer.succeed(AudienceStore)({
       ...unusedAudience,
+      getList: () => Effect.succeed(scenario.list ?? topicList),
       getContactByEmail: (email) =>
         Effect.suspend(() => {
           const found = [ada, bob].find((contact) => contact.email === email);
@@ -122,9 +134,9 @@ const fixture = (scenario: Scenario = {}) => {
             ? Effect.fail(new Errors.ContactNotFound())
             : Effect.succeed(found);
         }),
-      addressStatus: (email, list) =>
+      addressStatus: (email, scope) =>
         Effect.succeed(
-          optOuts.has(`${email} ${list}`)
+          optOuts.has(`${email} ${scope.topicId}`)
             ? ("unsubscribed" as const)
             : (statuses.get(email) ?? ("mailable" as const)),
         ),
@@ -214,7 +226,7 @@ describe("sendTest", () => {
         });
         const recipients = ["b@example.com", "a@example.com"];
 
-        const links = yield* Effect.forEach(recipients, linkFor);
+        const links = yield* Effect.forEach(recipients, (recipient) => linkFor(recipient));
 
         expect(fix.sent).toStrictEqual(
           recipients.map((recipient, index) => {
@@ -383,6 +395,28 @@ describe("sendTest", () => {
         { email: "ok@example.com", outcome: "accepted", messageId: "message-1" },
       ]);
       expect(fix.sent[0]?.mail).toMatchObject({ unsubscribeUrl: yield* linkFor("ok@example.com") });
+    }),
+  );
+
+  // ADR-0048: a segment's mail is its topic's, so the topic's opt-outs decide and its link leaves it.
+  it.effect("skips addresses that left a segment's topic, linking the rest to the topic", () =>
+    Effect.gen(function* () {
+      const topicId = "0195f0a0-1111-4222-8333-44444444209e";
+
+      const fix = fixture({
+        list: { ...topicList, kind: "segment", topicId },
+        optOuts: [["gone@example.com", topicId]],
+      });
+
+      const attempt = yield* run(fix, { to: ["gone@example.com", "ok@example.com"] });
+
+      expect(Result.isSuccess(attempt) && attempt.success.recipients).toStrictEqual([
+        { email: "gone@example.com", outcome: "skipped", reason: "unsubscribed" },
+        { email: "ok@example.com", outcome: "accepted", messageId: "message-1" },
+      ]);
+      expect(fix.sent[0]?.mail).toMatchObject({
+        unsubscribeUrl: yield* linkFor("ok@example.com", topicId),
+      });
     }),
   );
 

@@ -39,6 +39,7 @@ import { unusedAudience, unusedCampaigns } from "../storage/Testing.ts";
 
 import type { ApiKeyOperations, StoredApiKey } from "../storage/ApiKeys.ts";
 import type { AudienceOperations } from "../storage/Audience.ts";
+import type { OptOutState } from "../storage/Addresses.ts";
 import type { DirectSubscription } from "../storage/Subscriptions.ts";
 import type { CampaignControl, CampaignStoreOperations } from "../storage/Campaigns.ts";
 
@@ -70,7 +71,22 @@ const previewKey = "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017
 
 const contact: Schemas.Contact = { id: contactId, email, createdAt };
 
-const list: Schemas.ContactList = { id: listId, name: "Readers", createdAt };
+const list: Schemas.ContactList = {
+  id: listId,
+  name: "Readers",
+  createdAt,
+  kind: "topic",
+  category: "marketing",
+};
+
+/** What an address left, as the sign-up's state read reports it. */
+const left: OptOutState = {
+  optOuts: [listId],
+  leftAllLists: false,
+  rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
+};
 
 /** The two tags every body part carries (ADR-0041). */
 const footer = "\n{{ unsubscribe_url }}\n{{ postal_address }}";
@@ -115,6 +131,8 @@ const record = {
   optOuts: [],
   leftAllLists: false,
   rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
   transientBounces: [],
   consents: [],
   pending: [],
@@ -393,7 +411,9 @@ describe("lists", () => {
       });
 
       const created = yield* call((client) =>
-        client.lists.create({ payload: { name: " Weekly " } }),
+        client.lists.create({
+          payload: { name: " Weekly ", kind: "topic", category: "marketing" },
+        }),
       );
 
       expect(created.name).toBe("Weekly");
@@ -420,6 +440,40 @@ describe("lists", () => {
     }),
   );
 
+  // ADR-0048: a segment takes its topic's category, so an opt-out from it is judged as the topic's.
+  it.effect("creates a segment with its topic's category, and refuses one naming no topic", () =>
+    Effect.gen(function* () {
+      const created: Array<Schemas.ContactList> = [];
+      const topic = { ...list, category: "product" as const };
+
+      const segmenting = (getTopic: AudienceOperations["getTopic"]) =>
+        api({
+          audience: {
+            getTopic,
+            createList: (segment) =>
+              Effect.sync(() => {
+                created.push(segment);
+              }),
+          },
+        }).pipe(
+          Effect.flatMap(({ call }) =>
+            call((client) =>
+              client.lists.create({
+                payload: { name: "Launch buyers", kind: "segment", topicId: listId },
+              }),
+            ),
+          ),
+        );
+
+      const segment = yield* segmenting(() => Effect.succeed(topic));
+      const refused = yield* Effect.flip(segmenting(() => Effect.fail(new Errors.TopicNotFound())));
+
+      expect(segment).toMatchObject({ kind: "segment", category: "product", topicId: listId });
+      expect(created).toStrictEqual([segment]);
+      expect(refused).toStrictEqual(new Errors.TopicNotFound());
+    }),
+  );
+
   it.effect("lists, adds and removes members, and imports contacts", () =>
     Effect.gen(function* () {
       const calls: Array<ReadonlyArray<unknown>> = [];
@@ -427,7 +481,10 @@ describe("lists", () => {
 
       const { call } = yield* api({
         audience: {
-          listMembers: recording(calls, { items: [contact], nextCursor: contactId }),
+          listMembers: recording(calls, {
+            list,
+            page: { items: [contact], nextCursor: contactId },
+          }),
           addMember: recording(calls, undefined),
           removeMember: recording(calls, undefined),
           importContacts: recording(calls, imported),
@@ -647,7 +704,10 @@ describe("campaigns", () => {
       const sent: Array<string> = [];
 
       const { call } = yield* api({
-        audience: { addressStatus: () => Effect.succeed("mailable" as const) },
+        audience: {
+          getList: () => Effect.succeed(list),
+          addressStatus: () => Effect.succeed("mailable" as const),
+        },
         campaigns: {
           getSummary: () => Effect.succeed(campaign),
           getBody: () => Effect.succeed({ text: campaign.text }),
@@ -915,8 +975,7 @@ describe("subscriptions", () => {
     requestSubscription: AudienceOperations["requestSubscription"] = () => Effect.void,
   ): Stubs => ({
     audience: {
-      getList: () => Effect.succeed(list),
-      subscriptionState: () => Effect.succeed(state),
+      subscriptionState: () => Effect.succeed({ list, state }),
       requestSubscription,
     },
     guard: {
@@ -993,13 +1052,16 @@ describe("subscriptions", () => {
   );
 
   /** A sign-up through a key stored without a confirm page: single opt-in. */
-  const signUpDirectly = (state: SubscriptionState): Stubs => {
+  const signUpDirectly = (
+    state: SubscriptionState,
+    signedUpTo: Schemas.ContactList = list,
+  ): Stubs => {
     const { confirmUrl: _, ...singleKey } = storedKey;
 
     return {
       keys: { getKey: () => Effect.succeed(singleKey) },
       audience: {
-        subscriptionState: () => Effect.succeed(state),
+        subscriptionState: () => Effect.succeed({ list: signedUpTo, state }),
         subscribeDirectly: () => Effect.void,
       },
     };
@@ -1015,21 +1077,21 @@ describe("subscriptions", () => {
     ],
     [
       "an address that left the list, on consent",
-      SubscriptionState.OptedOut({ leftAllLists: false }),
+      SubscriptionState.OptedOut({ left }),
       {},
       201,
       `{"_tag":"Subscribed","listId":"${listId}"}`,
     ],
     [
       "an existing customer who left the list",
-      SubscriptionState.OptedOut({ leftAllLists: false }),
+      SubscriptionState.OptedOut({ left }),
       { consent: { basis: "existingCustomer", source: "Checkout", wording: "Updates follow." } },
       409,
       `{"_tag":"AddressOptedOut","email":"${email}"}`,
     ],
     [
       "an account holder who left the list",
-      SubscriptionState.OptedOut({ leftAllLists: false }),
+      SubscriptionState.OptedOut({ left }),
       { consent: { basis: "accountHolder", source: "Account sign-up" } },
       409,
       `{"_tag":"AddressOptedOut","email":"${email}"}`,
@@ -1045,6 +1107,26 @@ describe("subscriptions", () => {
       }),
   );
 
+  // ADR-0048: a segment is the operator's selection, so no sign-up to it lifts its topic's opt-out.
+  it.effect("refuses a consent sign-up to a segment of a topic the address left", () =>
+    Effect.gen(function* () {
+      const segment: Schemas.ContactList = {
+        ...list,
+        kind: "segment",
+        topicId: campaignId,
+      };
+
+      const { respond } = yield* api(signUpDirectly(SubscriptionState.OptedOut({ left }), segment));
+
+      const response = yield* respond(subscribing());
+
+      expect([response.status, response.body]).toStrictEqual([
+        409,
+        `{"_tag":"AddressOptedOut","email":"${email}"}`,
+      ]);
+    }),
+  );
+
   it.effect("reads a sign-up without basis or IP as consent, and the other bases as named", () =>
     Effect.gen(function* () {
       const subscriptions: Array<DirectSubscription> = [];
@@ -1053,7 +1135,8 @@ describe("subscriptions", () => {
       const { respond } = yield* api({
         keys: { getKey: () => Effect.succeed(singleKey) },
         audience: {
-          subscriptionState: () => Effect.succeed(SubscriptionState.NotSubscribed()),
+          subscriptionState: () =>
+            Effect.succeed({ list, state: SubscriptionState.NotSubscribed() }),
           subscribeDirectly: (subscription) =>
             Effect.sync(() => {
               subscriptions.push(subscription);
@@ -1113,7 +1196,7 @@ describe("subscriptions", () => {
       const { respond } = yield* api({
         audience: {
           subscriptionState: () =>
-            Effect.succeed(SubscriptionState.OptedOut({ leftAllLists: false })),
+            Effect.succeed({ list, state: SubscriptionState.OptedOut({ left }) }),
         },
       });
 
@@ -1285,6 +1368,7 @@ describe("public errors", () => {
       status: 503,
       request: () => send("POST", `/campaigns/${campaignId}/test`, `{"to":["${email}"]}`),
       stubs: {
+        audience: { getList: () => Effect.succeed(list) },
         campaigns: {
           getSummary: () => Effect.succeed(campaign),
           getBody: () => Effect.succeed({ text: campaign.text }),
@@ -1380,6 +1464,7 @@ describe("failure reporting", () => {
       failure: "ThrottlingException",
       request: () => send("POST", `/campaigns/${campaignId}/test`, `{"to":["${email}"]}`),
       stubs: {
+        audience: { getList: () => Effect.succeed(list) },
         campaigns: {
           getSummary: () => Effect.succeed(campaign),
           getBody: () => Effect.succeed({ text: campaign.text }),

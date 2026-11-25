@@ -15,6 +15,8 @@ const local = {
   optOuts: [],
   leftAllLists: false,
   rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
   transientBounces: [],
   consents: [],
   pending: [],

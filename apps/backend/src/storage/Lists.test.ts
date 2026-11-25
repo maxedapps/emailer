@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { describe, expect, it } from "@effect/vitest";
 
 import { str } from "./Items.ts";
-import { listOperations } from "./Lists.ts";
+import { listOperations, topicReads } from "./Lists.ts";
 import {
   conditionFailed,
   createdAt,
@@ -35,7 +35,16 @@ const listItem = (id: string, name: string, at: string) => ({
   id: { S: id },
   name: { S: name },
   createdAt: { S: at },
+  kind: { S: "topic" },
+  category: { S: "marketing" },
 });
+
+const segmentItem = {
+  ...listItem(otherListId, "Launch buyers", createdAt),
+  kind: { S: "segment" },
+  category: { S: "marketing" },
+  topicId: { S: listId },
+};
 
 const withTable = (replies: ScriptedReplies) => {
   const table = scriptedTable(replies);
@@ -50,12 +59,94 @@ describe("createList", () => {
       Effect.gen(function* () {
         const { table, operations } = withTable({ putItem: [succeeded] });
 
-        yield* operations.createList({ id: listId, name: "Subscribers", createdAt });
+        yield* operations.createList({
+          id: listId,
+          name: "Subscribers",
+          createdAt,
+          kind: "topic",
+          category: "marketing",
+        });
 
         expect(table.putItemRequests[0]?.Item).toStrictEqual(
           listItem(listId, "Subscribers", createdAt),
         );
       }),
+  );
+
+  it.effect("writes a segment with the topic it names", () =>
+    Effect.gen(function* () {
+      const { table, operations } = withTable({ putItem: [succeeded] });
+
+      yield* operations.createList({
+        id: otherListId,
+        name: "Launch buyers",
+        createdAt,
+        kind: "segment",
+        category: "marketing",
+        topicId: listId,
+      });
+
+      expect(table.putItemRequests[0]?.Item).toStrictEqual(segmentItem);
+    }),
+  );
+});
+
+describe("getTopic", () => {
+  it.effect("answers the topic a new segment names", () =>
+    Effect.gen(function* () {
+      const { operations } = withTable({
+        getItem: [Effect.succeed({ Item: listItem(listId, "Subscribers", createdAt) })],
+      });
+
+      expect(yield* operations.getTopic(listId)).toMatchObject({ id: listId, kind: "topic" });
+    }),
+  );
+
+  // ADR-0048: a segment names a topic, never another segment, so one read finds every opt-out.
+  it.effect.each([
+    ["a segment", [Effect.succeed({ Item: segmentItem })]],
+    ["a list that is not there", [Effect.succeed({})]],
+  ] as const)("answers TopicNotFound for %s", ([_label, getItem]) =>
+    Effect.gen(function* () {
+      const { operations } = withTable({ getItem: [...getItem] });
+
+      expect(yield* Effect.flip(operations.getTopic(otherListId))).toStrictEqual(
+        new Errors.TopicNotFound(),
+      );
+    }),
+  );
+});
+
+describe("topicOf", () => {
+  const topicOf = (replies: ScriptedReplies) => {
+    const table = scriptedTable(replies);
+
+    return { table, run: topicReads(primitivesFor(table)).topicOf(otherListId) };
+  };
+
+  it.effect("reads only a segment's topic, eventually consistent, and answers it", () =>
+    Effect.gen(function* () {
+      const { table, run } = topicOf({
+        getItem: [Effect.succeed({ Item: { v: { N: "1" }, topicId: { S: listId } } })],
+      });
+
+      expect(yield* run).toBe(listId);
+      expect(table.getItemRequests[0]).toMatchObject({
+        Key: { pk: str(`LIST#${otherListId}`), sk: str("META") },
+        ProjectionExpression: "#a0, #a1",
+        ExpressionAttributeNames: { "#a0": "v", "#a1": "topicId" },
+      });
+      expect(table.getItemRequests[0]?.ConsistentRead).not.toBe(true);
+    }),
+  );
+
+  it.effect.each([
+    ["a topic, which names none", [Effect.succeed({ Item: { v: { N: "1" } } })]],
+    ["a list since deleted", [Effect.succeed({})]],
+  ] as const)("answers the ID itself for %s", ([_label, getItem]) =>
+    Effect.gen(function* () {
+      expect(yield* topicOf({ getItem: [...getItem] }).run).toBe(otherListId);
+    }),
   );
 });
 
@@ -70,6 +161,8 @@ describe("getList", () => {
         id: listId,
         name: "Subscribers",
         createdAt,
+        kind: "topic",
+        category: "marketing",
       });
     }),
   );
@@ -108,6 +201,8 @@ describe("renameList", () => {
         id: listId,
         name: "Members",
         createdAt,
+        kind: "topic",
+        category: "marketing",
       });
 
       // Asserted whole: an added `gsi1sk` clause would keep the index out of step with the item,

@@ -1,6 +1,6 @@
-import { ListNotFound } from "@emailer/api/Errors";
+import { ListNotFound, TopicNotFound } from "@emailer/api/Errors";
 import * as Schemas from "@emailer/api/Schemas";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { itemReader, itemWriter, listingAttributes, str } from "./Items.ts";
 
@@ -16,9 +16,51 @@ const listKind = "list";
 
 export const listKey = (listId: string) => ({ pk: str(`LIST#${listId}`), sk: str("META") });
 
-const readList = itemReader(Schemas.ContactList);
+/** What an opt-out from a list's mail leaves, and whether leaving all marketing covers it (ADR-0048). */
+export interface OptOutScope {
+  readonly topicId: string;
+  readonly category: Schemas.ListCategory;
+}
+
+export const scopeOf = (list: Schemas.ContactList): OptOutScope => ({
+  topicId: list.kind === "topic" ? list.id : list.topicId,
+  category: list.category,
+});
+
+export const readList = itemReader(Schemas.ContactList);
 
 const writeList = itemWriter(Schemas.ContactList);
+
+/**
+ * A segment's topic and the record version every read checks: the only attributes of a list item
+ * the public unsubscribe function may read.
+ */
+export const topicAttributes = ["v", "topicId"];
+
+const readSegmentTopic = itemReader(
+  Schema.Struct({ topicId: Schema.optionalKey(Schemas.EntityId) }),
+);
+
+/**
+ * The topic an opt-out from a list's mail leaves (ADR-0048): a segment's topic, else the ID itself,
+ * which is a topic's own or that of a list since deleted. One eventually consistent read of one
+ * attribute, which never changes once the list is created.
+ */
+export const topicReads = (primitives: Pick<ReadPrimitives, "readAttributes">) => {
+  const topicOf = Effect.fn("Storage.topicOf")(function* (listId: string) {
+    const response = yield* primitives.readAttributes("topicOf", listKey(listId), topicAttributes);
+
+    if (response.Item === undefined) {
+      return listId;
+    }
+
+    const { topicId } = yield* readSegmentTopic("topicOf", response.Item);
+
+    return topicId ?? listId;
+  });
+
+  return { topicOf } as const;
+};
 
 export const listOperations = (
   primitives: ReadPrimitives & WritePrimitives & UpdatePrimitives & PagePrimitives,
@@ -42,6 +84,15 @@ export const listOperations = (
     }
 
     return yield* readList("getList", response.Item);
+  });
+
+  /** The topic a new segment names, whose category it takes. */
+  const getTopic = Effect.fn("Storage.getTopic")(function* (topicId: string) {
+    const topic = yield* getList(topicId).pipe(
+      Effect.catchTag("ListNotFound", () => Effect.fail(new TopicNotFound())),
+    );
+
+    return topic.kind === "topic" ? topic : yield* new TopicNotFound();
   });
 
   const listLists = Effect.fn("Storage.listLists")(function* (
@@ -77,5 +128,5 @@ export const listOperations = (
     return yield* readList("renameList", renamed);
   });
 
-  return { createList, getList, listLists, renameList } as const;
+  return { createList, getList, getTopic, listLists, renameList } as const;
 };

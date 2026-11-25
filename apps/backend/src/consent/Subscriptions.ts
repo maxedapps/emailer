@@ -18,10 +18,7 @@ import { AudienceStore } from "../storage/Audience.ts";
 import { SubscriptionState } from "../storage/Subscriptions.ts";
 import { hashSecret, IssuedSecret, issueSecret } from "../Tokens.ts";
 
-import type { Data } from "effect";
-
-/** How an address left a list it signs up for again. */
-type OptedOut = Data.TaggedEnum.Value<SubscriptionState, "OptedOut">;
+import type { OptOutState } from "../storage/Addresses.ts";
 
 /**
  * The key's confirm page, with the link's token added to whatever query it already has. The token
@@ -48,13 +45,13 @@ const confirmationLink = (
  */
 const requestConfirmation = Effect.fn("Subscriptions.requestConfirmation")(function* (
   payload: Schemas.SubscribePayload,
+  list: Schemas.ContactList,
   shown: { readonly source: string; readonly wording: string },
   confirmPage: string,
 ) {
   const audience = yield* AudienceStore;
   const guard = yield* SendGuard;
   const mailer = yield* Mailer;
-  const list = yield* audience.getList(payload.listId);
   const allowance = yield* guard.recent;
 
   if (allowance.refusal !== undefined) {
@@ -65,7 +62,7 @@ const requestConfirmation = Effect.fn("Subscriptions.requestConfirmation")(funct
 
   yield* audience.requestSubscription({
     email: payload.email,
-    listId: payload.listId,
+    listId: list.id,
     name: payload.name,
     attributes: payload.attributes,
     source: shown.source,
@@ -78,7 +75,7 @@ const requestConfirmation = Effect.fn("Subscriptions.requestConfirmation")(funct
   const confirmUrl = confirmationLink(
     confirmPage,
     Schemas.mailboxKey(payload.email),
-    payload.listId,
+    list.id,
     secret,
   );
 
@@ -94,18 +91,19 @@ const requestConfirmation = Effect.fn("Subscriptions.requestConfirmation")(funct
 
 /**
  * A single opt-in (ADR-0037): the subscriber joins at once, with the sign-up as the evidence of its
- * basis, and nothing is mailed. `rejoin`, the opt-out the address left the list by, brings it back
- * (ADR-0045).
+ * basis, and nothing is mailed. `rejoin`, what the address left the list's topic by, brings it
+ * back (ADR-0045, ADR-0048).
  */
 const subscribeDirectly = Effect.fn("Subscriptions.subscribeDirectly")(function* (
   payload: Schemas.SubscribePayload,
-  rejoin: OptedOut | undefined,
+  list: Schemas.ContactList,
+  rejoin: OptOutState | undefined,
 ) {
   const audience = yield* AudienceStore;
 
   yield* audience.subscribeDirectly({
     email: payload.email,
-    listId: payload.listId,
+    list,
     name: payload.name,
     attributes: payload.attributes,
     consent: payload.consent,
@@ -115,44 +113,53 @@ const subscribeDirectly = Effect.fn("Subscriptions.subscribeDirectly")(function*
     rejoin,
   });
 
-  return Schemas.Subscribed.make({ listId: payload.listId });
+  return Schemas.Subscribed.make({ listId: list.id });
 });
 
 /**
- * A single opt-in for an address that left the list: consent brings it back; an existing customer
+ * A single opt-in for an address that left the topic: consent brings it back; an existing customer
  * or account holder stays out, since they objected, and buying again or keeping the account is no
  * new consent.
  */
 const rejoin = Effect.fn("Subscriptions.rejoin")(function* (
   payload: Schemas.SubscribePayload,
-  optedOut: OptedOut,
+  list: Schemas.ContactList,
+  left: OptOutState,
 ) {
   if (payload.consent.basis !== "consent") {
     return yield* new AddressOptedOut({ email: Schemas.mailboxKey(payload.email) });
   }
 
-  return yield* subscribeDirectly(payload, optedOut);
+  return yield* subscribeDirectly(payload, list, left);
 });
 
 /**
- * The address joins as its state with the list allows: `fresh` when it never left, `back` when it
- * did. One already on the list or undeliverable is answered without either.
+ * The address joins the list as its state allows: `fresh` when it never left the list's topic,
+ * `back` when it did. One already on the list or undeliverable is answered without either, and so
+ * is one that left a segment's topic: a segment's sign-up never brings an address back, since
+ * segments are built for sends, not signed up to (ADR-0048).
  */
 const join = Effect.fn("Subscriptions.join")(function* <A, E, R, BackA, BackE, BackR>(
   payload: Schemas.SubscribePayload,
   ways: {
-    readonly fresh: Effect.Effect<A, E, R>;
-    readonly back: (optedOut: OptedOut) => Effect.Effect<BackA, BackE, BackR>;
+    readonly fresh: (list: Schemas.ContactList) => Effect.Effect<A, E, R>;
+    readonly back: (
+      list: Schemas.ContactList,
+      left: OptOutState,
+    ) => Effect.Effect<BackA, BackE, BackR>;
   },
 ) {
   const audience = yield* AudienceStore;
-  const state = yield* audience.subscriptionState(payload.listId, payload.email);
+  const { list, state } = yield* audience.subscriptionState(payload.listId, payload.email);
 
   return yield* SubscriptionState.$match(state, {
     Undeliverable: ({ reason }) => Effect.fail(new AddressUndeliverable({ reason })),
     Subscribed: () => Effect.succeed(Schemas.AlreadySubscribed.make({})),
-    OptedOut: ways.back,
-    NotSubscribed: () => ways.fresh,
+    OptedOut: ({ left }) =>
+      list.kind === "segment"
+        ? Effect.fail(new AddressOptedOut({ email: Schemas.mailboxKey(payload.email) }))
+        : ways.back(list, left),
+    NotSubscribed: () => ways.fresh(list),
   });
 });
 
@@ -160,8 +167,8 @@ const join = Effect.fn("Subscriptions.join")(function* <A, E, R, BackA, BackE, B
  * A site's sign-up, as its key opts in and on the basis it names (ADR-0045, ADR-0046). A double
  * opt-in key takes consent only, since a confirmation would turn any other basis into consent: it
  * starts the confirmation, and the subscriber joins once they use the mailed link, which also takes
- * them back after they left. A single opt-in key joins them at once, mailing nothing, and brings
- * back an address that left the list on consent only.
+ * them back to a topic they left. A single opt-in key joins them at once, mailing nothing, and
+ * brings back an address that left the topic on consent only.
  */
 export const subscribe = Effect.fn("Subscriptions.subscribe")(function* (
   payload: Schemas.SubscribePayload,
@@ -178,14 +185,17 @@ export const subscribe = Effect.fn("Subscriptions.subscribe")(function* (
       return yield* new Forbidden();
     }
 
-    const confirmation = requestConfirmation(payload, consent, integration.optIn.confirmUrl);
+    const { confirmUrl } = integration.optIn;
 
-    return yield* join(payload, { fresh: confirmation, back: () => confirmation });
+    const confirmation = (list: Schemas.ContactList) =>
+      requestConfirmation(payload, list, consent, confirmUrl);
+
+    return yield* join(payload, { fresh: confirmation, back: confirmation });
   }
 
   return yield* join(payload, {
-    fresh: subscribeDirectly(payload, undefined),
-    back: (optedOut) => rejoin(payload, optedOut),
+    fresh: (list) => subscribeDirectly(payload, list, undefined),
+    back: (list, left) => rejoin(payload, list, left),
   });
 });
 
@@ -198,8 +208,8 @@ const statusOf = {
 } as const satisfies Record<SubscriptionState["_tag"], Schemas.SubscriptionStatus["status"]>;
 
 /**
- * Where an address stands with one of the key's lists, as a sign-up would find it (ADR-0045): for a
- * signed-in user's own settings, read server to server, never from a public form.
+ * Where an address stands with one of the key's lists, as a sign-up would find it (ADR-0045,
+ * ADR-0048): for a signed-in user's own settings, read server to server, never from a public form.
  */
 export const status = Effect.fn("Subscriptions.status")(function* (
   payload: Schemas.ListAddressPayload,
@@ -211,7 +221,7 @@ export const status = Effect.fn("Subscriptions.status")(function* (
     return yield* new Forbidden();
   }
 
-  const state = yield* audience.subscriptionState(payload.listId, payload.email);
+  const { state } = yield* audience.subscriptionState(payload.listId, payload.email);
 
   return Schemas.SubscriptionStatus.make({ status: statusOf[state._tag] });
 });
@@ -261,8 +271,8 @@ export const confirm = Effect.fn("Subscriptions.confirm")(function* (
 });
 
 /**
- * An opt-out from the site's own unsubscribe link (ADR-0037): the same write as the service's
- * signed link, so repeating it changes nothing.
+ * An opt-out from the site's own unsubscribe link (ADR-0037): the same opt-out from the list's
+ * topic as the service's signed link, so repeating it changes nothing.
  */
 export const optOut = Effect.fn("Subscriptions.optOut")(function* (
   payload: Schemas.ListAddressPayload,

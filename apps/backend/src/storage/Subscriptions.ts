@@ -1,4 +1,5 @@
 import {
+  AddressOptedOut,
   ConfirmationNotFound,
   ConfirmationRecentlySent,
   ContactChanged,
@@ -26,10 +27,10 @@ import {
   reservationKey,
   retryLostRace,
 } from "./Contacts.ts";
-import { listKey } from "./Lists.ts";
+import { listKey, readList, scopeOf } from "./Lists.ts";
 import { joinActions, memberKey } from "./Membership.ts";
 
-import type { OptOutState } from "./Addresses.ts";
+import type { AddressState, OptOutState } from "./Addresses.ts";
 import type {
   Action,
   BatchPrimitives,
@@ -52,33 +53,39 @@ export type SubscriptionState = Data.TaggedEnum<{
   /** A member of the list who has not left it. */
   Subscribed: {};
   /**
-   * The address left the list, whether or not its contact is still a member: on its own, or with
-   * all lists (ADR-0047).
+   * The address left the list's topic, whether or not its contact is still a member: on its own,
+   * with all lists (ADR-0047) or with all marketing (ADR-0048). It carries what a rejoin lifts.
    */
-  OptedOut: Pick<OptOutState, "leftAllLists">;
+  OptedOut: { readonly left: OptOutState };
   NotSubscribed: {};
 }>;
 
 export const SubscriptionState = Data.taggedEnum<SubscriptionState>();
 
+/** A list a sign-up names, and where the address stands with it. */
+interface ListStanding {
+  readonly list: Schemas.ContactList;
+  readonly state: SubscriptionState;
+}
+
 /** A pending sign-up as requested, before storage gives it its expiry. */
 export type SubscriptionRequest = Omit<PendingSubscription, "ttl">;
 
 /**
- * A single opt-in sign-up (ADR-0037): whom to add and how, its basis and evidence, the identifier a
- * new contact would take, and, when it brings the address back onto a list it left, the opt-out it
- * lifts (ADR-0045).
+ * A single opt-in sign-up (ADR-0037): whom to add to which list and how, its basis and evidence,
+ * the identifier a new contact would take, and, when it brings the address back onto a topic it
+ * left, the opt-outs it lifts (ADR-0045, ADR-0048).
  */
 export interface DirectSubscription {
   readonly email: string;
-  readonly listId: string;
+  readonly list: Schemas.ContactList;
   readonly name?: string | undefined;
   readonly attributes?: Schemas.ContactAttributes | undefined;
   readonly consent: Schemas.LegalBasis;
   readonly ip?: string | undefined;
   readonly contactId: string;
   readonly subscribedAt: string;
-  readonly rejoin: Pick<OptOutState, "leftAllLists"> | undefined;
+  readonly rejoin: OptOutState | undefined;
 }
 
 /** A confirmation link used, and the identifier a new contact would take. */
@@ -101,40 +108,60 @@ export const subscriptionOperations = (
 ) => {
   const { readItem, putIf, transact } = primitives;
 
+  /** The address's standing given its stored state, reading the membership only if it may count. */
+  const standingOf = Effect.fnUntraced(function* (
+    list: Schemas.ContactList,
+    address: AddressState,
+    reservation: StoredItem | undefined,
+  ) {
+    if (address.mailbox !== "mailable") {
+      return SubscriptionState.Undeliverable({ reason: address.mailbox });
+    }
+
+    if (optedOutOf(address, scopeOf(list))) {
+      return SubscriptionState.OptedOut({ left: address });
+    }
+
+    if (reservation === undefined) {
+      return SubscriptionState.NotSubscribed();
+    }
+
+    const { contactId } = yield* readReservation("subscriptionState", reservation);
+    const member = yield* readItem("subscriptionState", memberKey(list.id, contactId));
+
+    return member.Item === undefined
+      ? SubscriptionState.NotSubscribed()
+      : SubscriptionState.Subscribed();
+  });
+
   /**
-   * The address item and the reservation are read together; the membership only if a contact holds
-   * the address. An address opted out of the list stays so, whatever its membership.
+   * The list, the address item and the reservation are read together; the membership only if a
+   * contact holds the address. An address opted out of the list's topic stays so, whatever its
+   * membership.
    */
   const subscriptionState = Effect.fn("Storage.subscriptionState")(function* (
     listId: string,
     email: string,
   ) {
-    const [address, reservation] = yield* Effect.all(
+    const [stored, address, reservation] = yield* Effect.all(
       [
+        readItem("subscriptionState", listKey(listId)),
         readAddressState(primitives, "subscriptionState", email),
         readItem("subscriptionState", reservationKey(email)),
       ],
-      { concurrency: 2 },
+      { concurrency: 3 },
     );
 
-    if (address.mailbox !== "mailable") {
-      return SubscriptionState.Undeliverable({ reason: address.mailbox });
+    if (stored.Item === undefined) {
+      return yield* new ListNotFound();
     }
 
-    if (optedOutOf(address, listId)) {
-      return SubscriptionState.OptedOut({ leftAllLists: address.leftAllLists });
-    }
+    const list = yield* readList("subscriptionState", stored.Item);
 
-    if (reservation.Item === undefined) {
-      return SubscriptionState.NotSubscribed();
-    }
-
-    const { contactId } = yield* readReservation("subscriptionState", reservation.Item);
-    const member = yield* readItem("subscriptionState", memberKey(listId, contactId));
-
-    return member.Item === undefined
-      ? SubscriptionState.NotSubscribed()
-      : SubscriptionState.Subscribed();
+    return {
+      list,
+      state: yield* standingOf(list, address, reservation.Item),
+    } satisfies ListStanding;
   });
 
   /**
@@ -223,26 +250,15 @@ export const subscriptionOperations = (
   });
 
   /**
-   * A single opt-in: joins the list and records its basis in one transaction, with no link to
-   * confirm. The caller decides whether it may bring back an address that left the list; `rejoin`
-   * lifts that opt-out from the list in the same transaction.
+   * A single opt-in: joins the list the caller read and records its basis in one transaction, with
+   * no link to confirm. The caller decides whether it may bring back an address that left the
+   * list's topic; `rejoin` lifts that opt-out in the same transaction.
    */
   const subscribeDirectly = Effect.fn("Storage.subscribeDirectly")(function* (
     subscription: DirectSubscription,
   ) {
-    const { email, listId, subscribedAt } = subscription;
-
-    const [list, holders] = yield* Effect.all(
-      [
-        readItem("subscribeDirectly", listKey(listId)),
-        readHolders(primitives, "subscribeDirectly", [email]),
-      ],
-      { concurrency: 2 },
-    );
-
-    if (list.Item === undefined) {
-      return yield* new ListNotFound();
-    }
+    const { email, list, subscribedAt } = subscription;
+    const holders = yield* readHolders(primitives, "subscribeDirectly", [email]);
 
     const candidate = contactOf(
       subscription.contactId,
@@ -255,20 +271,21 @@ export const subscriptionOperations = (
     const joined = yield* consentedJoin(
       candidate,
       holders,
-      joinedAtOnce(listId, subscription.consent, subscription.ip, subscribedAt),
+      joinedAtOnce(list.id, subscription.consent, subscription.ip, subscribedAt),
     );
 
     return yield* transact(
       "subscribeDirectly",
       subscription.rejoin === undefined
         ? joined
-        : [...joined, rejoinAction(email, listId, subscription.rejoin)],
+        : [...joined, rejoinAction(email, scopeOf(list), subscription.rejoin)],
     );
   }, retryLostRace);
 
   /**
    * Joins the pending subscriber to the list as an import would, records the consent, consumes the
-   * link and lifts the list's opt-out if it has one, in one transaction.
+   * link and lifts the opt-out from a topic if it has one, in one transaction. An address opted out
+   * of a segment's topic is refused instead: a segment's sign-up never brings it back (ADR-0048).
    *
    * The pending item is deleted first, conditioned on the secret: a link used twice, even at once,
    * joins once, and the second use answers `ConfirmationNotFound`, which is not retried. An expired
@@ -306,6 +323,14 @@ export const subscriptionOperations = (
       return yield* new ListNotFound();
     }
 
+    const target = yield* readList("confirmSubscription", list.Item);
+    const scope = scopeOf(target);
+    const left = optedOutOf(address, scope);
+
+    if (left && target.kind === "segment") {
+      return yield* new AddressOptedOut({ email: Schemas.mailboxKey(email) });
+    }
+
     const candidate = contactOf(
       confirmation.contactId,
       stored.email,
@@ -314,8 +339,8 @@ export const subscriptionOperations = (
       confirmedAt,
     );
 
-    // The confirmed mail proves the mailbox's owner wants back onto this list.
-    const rejoin = optedOutOf(address, listId) ? [rejoinAction(email, listId, address)] : [];
+    // The confirmed mail proves the mailbox's owner wants back onto this topic.
+    const rejoin = left ? [rejoinAction(email, scope, address)] : [];
 
     const actions: ReadonlyArray<Action<ConfirmationNotFound | ContactChanged>> = [
       {

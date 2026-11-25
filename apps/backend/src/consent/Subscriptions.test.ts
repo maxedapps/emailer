@@ -15,7 +15,7 @@ import { SubscriptionState } from "../storage/Subscriptions.ts";
 import { unusedAudience } from "../storage/Testing.ts";
 
 import type { SendError } from "../sending/Mailer.ts";
-import type { AddressOptOut } from "../storage/Addresses.ts";
+import type { AddressOptOut, OptOutState } from "../storage/Addresses.ts";
 import type {
   DirectSubscription,
   SubscriptionConfirmation,
@@ -27,6 +27,25 @@ const listId = "0195f0a0-1111-4222-8333-44444444109e";
 const otherListId = "0195f0a0-1111-4222-8333-44444444209e";
 
 const now = Date.parse("2026-09-25T10:00:00.000Z");
+
+/** The list signed up to: a marketing topic, unless a scenario names a segment. */
+const topic: Schemas.ContactList = {
+  id: listId,
+  name: "Monthly <News>",
+  createdAt: "2026-09-11T10:00:00.000Z",
+  kind: "topic",
+  category: "marketing",
+};
+
+/** What an address left, as the sign-up's state read reports it. */
+const left = (facts: Partial<OptOutState> = {}): OptOutState => ({
+  optOuts: [listId],
+  leftAllLists: false,
+  rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
+  ...facts,
+});
 
 const confirmPage = "https://www.example.com/newsletter/confirm?lang=en";
 
@@ -66,6 +85,7 @@ interface Scenario {
   readonly recent?: SendGuard["Service"]["recent"];
   readonly sendFailure?: SendError;
   readonly listMissing?: boolean;
+  readonly list?: Schemas.ContactList;
 }
 
 interface Sent {
@@ -92,11 +112,13 @@ const fixture = (scenario: Scenario = {}) => {
     }),
     Layer.succeed(AudienceStore)({
       ...unusedAudience,
-      getList: (id) =>
+      subscriptionState: () =>
         scenario.listMissing === true
           ? Effect.fail(new Errors.ListNotFound())
-          : Effect.succeed({ id, name: "Monthly <News>", createdAt: "2026-09-11T10:00:00.000Z" }),
-      subscriptionState: () => Effect.succeed(scenario.state ?? SubscriptionState.NotSubscribed()),
+          : Effect.succeed({
+              list: scenario.list ?? topic,
+              state: scenario.state ?? SubscriptionState.NotSubscribed(),
+            }),
       requestSubscription: (request) =>
         Effect.gen(function* () {
           const last = requests.at(-1);
@@ -117,11 +139,9 @@ const fixture = (scenario: Scenario = {}) => {
           requests.push(request);
         }),
       subscribeDirectly: (subscription) =>
-        scenario.listMissing === true
-          ? Effect.fail(new Errors.ListNotFound())
-          : Effect.sync(() => {
-              joins.push(subscription);
-            }),
+        Effect.sync(() => {
+          joins.push(subscription);
+        }),
       optOut: (request) =>
         Effect.sync(() => {
           optOuts.push(request);
@@ -305,7 +325,7 @@ describe("subscribe", () => {
 
   it.effect("mails a link to an address that left the list, so its owner may rejoin", () =>
     Effect.gen(function* () {
-      const fix = fixture({ state: SubscriptionState.OptedOut({ leftAllLists: false }) });
+      const fix = fixture({ state: SubscriptionState.OptedOut({ left: left() }) });
 
       expect(yield* signingUp(fix)).toStrictEqual(Schemas.ConfirmationSent.make({}));
       expect(fix.requests).toHaveLength(1);
@@ -420,7 +440,7 @@ describe("subscribe with a single opt-in key", () => {
       expect(fix.joins).toStrictEqual([
         {
           email: "Sam@example.com",
-          listId,
+          list: topic,
           name: "Sam",
           attributes: { page_path: "/waitlist" },
           consent: payload.consent,
@@ -446,15 +466,17 @@ describe("subscribe with a single opt-in key", () => {
 
   // ADR-0045: a signed-in user's new consent is the proof that they want back in; ADR-0047: also
   // after leaving all lists.
+  // ADR-0048: also after leaving all marketing.
   it.effect.each([
-    ["the list", false],
-    ["all lists", true],
-  ] as const)("brings an address that left %s back on a new consent", ([_label, leftAllLists]) =>
+    ["the list", left()],
+    ["all lists", left({ optOuts: [], leftAllLists: true })],
+    ["all marketing", left({ optOuts: [], leftAllMarketing: true })],
+  ] as const)("brings an address that left %s back on a new consent", ([_label, rejoin]) =>
     Effect.gen(function* () {
-      const fix = single({ state: SubscriptionState.OptedOut({ leftAllLists }) });
+      const fix = single({ state: SubscriptionState.OptedOut({ left: rejoin }) });
 
       expect(yield* signingUp(fix)).toStrictEqual(Schemas.Subscribed.make({ listId }));
-      expect(fix.joins).toMatchObject([{ consent: payload.consent, rejoin: { leftAllLists } }]);
+      expect(fix.joins).toMatchObject([{ consent: payload.consent, list: topic, rejoin }]);
     }),
   );
 
@@ -476,13 +498,13 @@ describe("subscribe with a single opt-in key", () => {
   it.effect.each([
     [
       "an existing customer who left the list, who stays out",
-      { state: SubscriptionState.OptedOut({ leftAllLists: false }) },
+      { state: SubscriptionState.OptedOut({ left: left() }) },
       customer,
       new Errors.AddressOptedOut({ email: "sam@example.com" }),
     ],
     [
       "an account holder who left the list, who stays out",
-      { state: SubscriptionState.OptedOut({ leftAllLists: false }) },
+      { state: SubscriptionState.OptedOut({ left: left() }) },
       accountHolder,
       new Errors.AddressOptedOut({ email: "sam@example.com" }),
     ],
@@ -498,6 +520,16 @@ describe("subscribe with a single opt-in key", () => {
       { state: SubscriptionState.Undeliverable({ reason: "suppressed" }) },
       payload,
       new Errors.AddressUndeliverable({ reason: "suppressed" }),
+    ],
+    // ADR-0048: a segment is the operator's selection, so no sign-up to it lifts its topic's opt-out.
+    [
+      "a consent sign-up to a segment of a topic the address left",
+      {
+        list: { ...topic, kind: "segment", topicId: otherListId },
+        state: SubscriptionState.OptedOut({ left: left({ optOuts: [otherListId] }) }),
+      },
+      payload,
+      new Errors.AddressOptedOut({ email: "sam@example.com" }),
     ],
   ] as const)("refuses %s, mailing nothing", ([_label, scenario, request, error]) =>
     Effect.gen(function* () {
@@ -535,7 +567,7 @@ describe("status", () => {
   it.effect.each([
     [SubscriptionState.Subscribed(), "subscribed"],
     [SubscriptionState.NotSubscribed(), "notSubscribed"],
-    [SubscriptionState.OptedOut({ leftAllLists: false }), "optedOut"],
+    [SubscriptionState.OptedOut({ left: left() }), "optedOut"],
     [SubscriptionState.Undeliverable({ reason: "bouncing" }), "undeliverable"],
   ] as const)("answers %s as %s", ([state, expected]) =>
     Effect.gen(function* () {

@@ -1,6 +1,7 @@
 import * as dynamodb from "@distilled.cloud/aws/dynamodb";
 import { describe, expect, it } from "@effect/vitest";
 import * as Errors from "@emailer/api/Errors";
+import type * as Schemas from "@emailer/api/Schemas";
 import { Effect } from "effect";
 
 import { allPrimitives } from "./Primitives.ts";
@@ -8,6 +9,7 @@ import { SubscriptionState, subscriptionOperations } from "./Subscriptions.ts";
 import { tableLogicalId } from "./Items.ts";
 import { cancelled, contactId, listId, scriptedTable, succeeded, tokensFor } from "./Testing.ts";
 
+import type { OptOutState } from "./Addresses.ts";
 import type {
   DirectSubscription,
   SubscriptionConfirmation,
@@ -173,40 +175,64 @@ const suppression = {
 
 const otherListId = "0195f0a0-1111-4222-8333-44444444209e";
 
+/** The list item a sign-up names: a marketing topic, unless a test makes it something else. */
+const listItem = (facts: dynamodb.AttributeMap = {}) => ({
+  pk: { S: `LIST#${listId}` },
+  sk: { S: "META" },
+  v: { N: "1" },
+  id: { S: listId },
+  name: { S: "Monthly" },
+  createdAt: { S: requestedAt },
+  kind: { S: "topic" },
+  category: { S: "marketing" },
+  ...facts,
+});
+
+const list = listItem();
+
+const productList = listItem({ category: { S: "product" } });
+
+/** A segment of the topic `otherListId`, whose opt-outs it shares (ADR-0048). */
+const segmentList = listItem({ kind: { S: "segment" }, topicId: { S: otherListId } });
+
+const leftAllMarketing = { leftAllMarketing: { BOOL: true } };
+
 describe("subscriptionState", () => {
   it.effect.each([
-    ["nothing recorded", [], SubscriptionState.NotSubscribed()],
-    ["a contact who is not a member", [reservation], SubscriptionState.NotSubscribed()],
-    ["a member", [reservation, membership], SubscriptionState.Subscribed()],
+    ["nothing recorded", [list], "NotSubscribed"],
+    ["a contact who is not a member", [list, reservation], "NotSubscribed"],
+    ["a member", [list, reservation, membership], "Subscribed"],
     [
       "a member who left the list",
-      [addressItem({ optOuts: { SS: [listId] } }), reservation, membership],
-      SubscriptionState.OptedOut({ leftAllLists: false }),
+      [list, addressItem({ optOuts: { SS: [listId] } }), reservation, membership],
+      "OptedOut",
     ],
     [
       "an address that left the list without a contact",
-      [addressItem({ optOuts: { SS: [listId] } })],
-      SubscriptionState.OptedOut({ leftAllLists: false }),
+      [list, addressItem({ optOuts: { SS: [listId] } })],
+      "OptedOut",
     ],
     // ADR-0045: leaving one list keeps the others.
     [
       "a member who left another list",
-      [addressItem({ optOuts: { SS: [otherListId] } }), reservation, membership],
-      SubscriptionState.Subscribed(),
+      [list, addressItem({ optOuts: { SS: [otherListId] } }), reservation, membership],
+      "Subscribed",
     ],
     // ADR-0047: an opt-out from before ADR-0045 left every list.
     [
       "a member who left all lists",
       [
+        productList,
         addressItem({ optOuts: { SS: [otherListId] }, leftAllLists: { BOOL: true } }),
         reservation,
         membership,
       ],
-      SubscriptionState.OptedOut({ leftAllLists: true }),
+      "OptedOut",
     ],
     [
       "a member who left all lists and rejoined this one",
       [
+        list,
         addressItem({
           optOuts: { SS: [otherListId] },
           leftAllLists: { BOOL: true },
@@ -215,19 +241,75 @@ describe("subscriptionState", () => {
         reservation,
         membership,
       ],
-      SubscriptionState.Subscribed(),
+      "Subscribed",
+    ],
+    // ADR-0048: all marketing covers marketing topics alone, until a consent brings one back.
+    [
+      "a member of a marketing topic who left all marketing",
+      [list, addressItem(leftAllMarketing), reservation, membership],
+      "OptedOut",
+    ],
+    [
+      "a member of a product topic who left all marketing",
+      [productList, addressItem(leftAllMarketing), reservation, membership],
+      "Subscribed",
+    ],
+    [
+      "a member who left all marketing and rejoined this topic",
+      [
+        list,
+        addressItem({ ...leftAllMarketing, rejoinedMarketing: { SS: [listId] } }),
+        reservation,
+        membership,
+      ],
+      "Subscribed",
+    ],
+    [
+      "a member of a segment whose topic it left",
+      [segmentList, addressItem({ optOuts: { SS: [otherListId] } }), reservation, membership],
+      "OptedOut",
     ],
     [
       "a suppressed member",
-      [addressItem(suppression), reservation, membership],
-      SubscriptionState.Undeliverable({ reason: "suppressed" }),
+      [list, addressItem(suppression), reservation, membership],
+      "Undeliverable",
     ],
   ] as const)("answers %s", ([_label, items, expected]) =>
     Effect.gen(function* () {
       const table = holding(items);
 
-      expect(yield* operationsFor(table).subscriptionState(listId, email)).toStrictEqual(expected);
+      const standing = yield* operationsFor(table).subscriptionState(listId, email);
+
+      expect(standing.list.id).toBe(listId);
+      expect(standing.state._tag).toBe(expected);
       expect(table.getItemRequests.every((read) => read.ConsistentRead === true)).toBe(true);
+    }),
+  );
+
+  it.effect("carries what the address left, for the rejoin to lift", () =>
+    Effect.gen(function* () {
+      const table = holding([
+        list,
+        addressItem({ optOuts: { SS: [listId] }, ...leftAllMarketing }),
+      ]);
+
+      const { state } = yield* operationsFor(table).subscriptionState(listId, email);
+
+      expect(SubscriptionState.$is("OptedOut")(state) && state.left).toMatchObject({
+        optOuts: [listId],
+        leftAllLists: false,
+        rejoined: [],
+        leftAllMarketing: true,
+        rejoinedMarketing: [],
+      });
+    }),
+  );
+
+  it.effect("answers ListNotFound for a list that is not there", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* Effect.flip(operationsFor(holding([])).subscriptionState(listId, email)),
+      ).toStrictEqual(new Errors.ListNotFound());
     }),
   );
 });
@@ -243,15 +325,6 @@ const confirmation: SubscriptionConfirmation = {
   contactId: newContactId,
   confirmedAt,
   confirmIp: "203.0.113.8",
-};
-
-const list = {
-  pk: { S: `LIST#${listId}` },
-  sk: { S: "META" },
-  v: { N: "1" },
-  id: { S: listId },
-  name: { S: "Monthly" },
-  createdAt: { S: requestedAt },
 };
 
 const pendingDelete = {
@@ -384,8 +457,8 @@ describe("confirmSubscription", () => {
           Update: {
             Table: tableLogicalId,
             Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
-            UpdateExpression: "DELETE optOuts :list",
-            ExpressionAttributeValues: { ":list": { SS: [listId] } },
+            UpdateExpression: "DELETE optOuts :topic",
+            ExpressionAttributeValues: { ":topic": { SS: [listId] } },
           },
         },
       ]);
@@ -410,10 +483,47 @@ describe("confirmSubscription", () => {
         Update: {
           Table: tableLogicalId,
           Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
-          UpdateExpression: "DELETE optOuts :list ADD rejoined :list",
-          ExpressionAttributeValues: { ":list": { SS: [listId] } },
+          UpdateExpression: "DELETE optOuts :topic ADD rejoined :topic",
+          ExpressionAttributeValues: { ":topic": { SS: [listId] } },
         },
       });
+    }),
+  );
+
+  it.effect("records the topic as rejoined for an address that left all marketing", () =>
+    Effect.gen(function* () {
+      const table = holding(
+        [pendingItem, list, reservation, addressItem(leftAllMarketing)],
+        [succeeded],
+      );
+
+      yield* confirming(table);
+
+      expect(table.transactionRequests[0]?.TransactItems?.at(-1)).toStrictEqual({
+        Update: {
+          Table: tableLogicalId,
+          Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
+          UpdateExpression: "DELETE optOuts :topic ADD rejoinedMarketing :topic",
+          ExpressionAttributeValues: { ":topic": { SS: [listId] } },
+        },
+      });
+    }),
+  );
+
+  // ADR-0048: a segment is the operator's selection, so its sign-up never lifts its topic's opt-out.
+  it.effect("refuses an address opted out of a segment's topic, writing nothing", () =>
+    Effect.gen(function* () {
+      const table = holding([
+        pendingItem,
+        segmentList,
+        reservation,
+        addressItem({ optOuts: { SS: [otherListId] } }),
+      ]);
+
+      expect(yield* Effect.flip(confirming(table))).toStrictEqual(
+        new Errors.AddressOptedOut({ email }),
+      );
+      expect(table.transactionRequests).toHaveLength(0);
     }),
   );
 
@@ -467,9 +577,27 @@ describe("confirmSubscription", () => {
 
 const subscribedAt = "2026-09-25T10:00:00.000Z";
 
+const topic: Schemas.ContactList = {
+  id: listId,
+  name: "Monthly",
+  createdAt: requestedAt,
+  kind: "topic",
+  category: "marketing",
+};
+
+/** What an address left, as the sign-up's state read reports it. */
+const left = (facts: Partial<OptOutState> = {}): OptOutState => ({
+  optOuts: [listId],
+  leftAllLists: false,
+  rejoined: [],
+  leftAllMarketing: false,
+  rejoinedMarketing: [],
+  ...facts,
+});
+
 const subscription: DirectSubscription = {
   email,
-  listId,
+  list: topic,
   name: "Sam",
   attributes: { page_path: "/waitlist" },
   consent: {
@@ -592,7 +720,7 @@ describe("subscribeDirectly", () => {
       Effect.gen(function* () {
         const table = holding([list, reservation], [succeeded]);
 
-        yield* subscribing(table, { ...subscription, rejoin: { leftAllLists: false } });
+        yield* subscribing(table, { ...subscription, rejoin: left() });
 
         expect(table.transactionRequests[0]?.TransactItems).toStrictEqual([
           ...heldJoin,
@@ -601,8 +729,8 @@ describe("subscribeDirectly", () => {
             Update: {
               Table: tableLogicalId,
               Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
-              UpdateExpression: "DELETE optOuts :list",
-              ExpressionAttributeValues: { ":list": { SS: [listId] } },
+              UpdateExpression: "DELETE optOuts :topic",
+              ExpressionAttributeValues: { ":topic": { SS: [listId] } },
             },
           },
         ]);
@@ -613,14 +741,17 @@ describe("subscribeDirectly", () => {
     Effect.gen(function* () {
       const table = holding([list, reservation], [succeeded]);
 
-      yield* subscribing(table, { ...subscription, rejoin: { leftAllLists: true } });
+      yield* subscribing(table, {
+        ...subscription,
+        rejoin: left({ optOuts: [], leftAllLists: true }),
+      });
 
       expect(table.transactionRequests[0]?.TransactItems?.at(-1)).toStrictEqual({
         Update: {
           Table: tableLogicalId,
           Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
-          UpdateExpression: "DELETE optOuts :list ADD rejoined :list",
-          ExpressionAttributeValues: { ":list": { SS: [listId] } },
+          UpdateExpression: "DELETE optOuts :topic ADD rejoined :topic",
+          ExpressionAttributeValues: { ":topic": { SS: [listId] } },
         },
       });
     }),
@@ -667,12 +798,40 @@ describe("subscribeDirectly", () => {
     }),
   );
 
-  it.effect("answers ListNotFound for a list that is gone, writing nothing", () =>
+  it.effect("records the topic as rejoined when the address left all marketing", () =>
     Effect.gen(function* () {
-      const table = holding([]);
+      const table = holding([reservation], [succeeded]);
 
-      expect(yield* Effect.flip(subscribing(table))).toStrictEqual(new Errors.ListNotFound());
-      expect(table.transactionRequests).toHaveLength(0);
+      yield* subscribing(table, {
+        ...subscription,
+        rejoin: left({ optOuts: [], leftAllLists: true, leftAllMarketing: true }),
+      });
+
+      expect(table.transactionRequests[0]?.TransactItems?.at(-1)).toStrictEqual({
+        Update: {
+          Table: tableLogicalId,
+          Key: { pk: { S: addressPk }, sk: { S: "ADDRESS" } },
+          UpdateExpression: "DELETE optOuts :topic ADD rejoined :topic, rejoinedMarketing :topic",
+          ExpressionAttributeValues: { ":topic": { SS: [listId] } },
+        },
+      });
+    }),
+  );
+
+  // ADR-0048: a product topic is not marketing, so leaving all marketing left nothing to lift.
+  it.effect("lifts no marketing opt-out for a product topic", () =>
+    Effect.gen(function* () {
+      const table = holding([reservation], [succeeded]);
+
+      yield* subscribing(table, {
+        ...subscription,
+        list: { ...topic, category: "product" },
+        rejoin: left({ leftAllMarketing: true }),
+      });
+
+      expect(table.transactionRequests[0]?.TransactItems?.at(-1)).toMatchObject({
+        Update: { UpdateExpression: "DELETE optOuts :topic" },
+      });
     }),
   );
 

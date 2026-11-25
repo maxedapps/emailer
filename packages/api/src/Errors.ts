@@ -64,6 +64,16 @@ export class ListNotFound extends Schema.TaggedError<
   }
 }
 
+/** A segment must name a topic: the ID names no list, or a segment (ADR-0048). */
+export class TopicNotFound extends Schema.TaggedError<
+  TopicNotFound,
+  { readonly brand: unique symbol }
+>()("TopicNotFound", {}, { httpApiStatus: 404 }) {
+  override get [ErrorReporter.ignore]() {
+    return true;
+  }
+}
+
 export class CampaignNotFound extends Schema.TaggedError<
   CampaignNotFound,
   { readonly brand: unique symbol }

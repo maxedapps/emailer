@@ -10,7 +10,17 @@ export const create = Effect.fn("Lists.create")(function* (payload: Schemas.Crea
   const id = yield* newIdentifier;
   const createdAt = yield* nowIso;
 
-  const list: Schemas.ContactList = { id, name: payload.name, createdAt };
+  const list: Schemas.ContactList =
+    payload.kind === "topic"
+      ? { id, name: payload.name, createdAt, kind: "topic", category: payload.category }
+      : {
+          id,
+          name: payload.name,
+          createdAt,
+          kind: "segment",
+          category: (yield* storage.getTopic(payload.topicId)).category,
+          topicId: payload.topicId,
+        };
 
   yield* storage.createList(list);
 

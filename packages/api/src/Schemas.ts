@@ -224,11 +224,29 @@ export const Contact = Schema.Struct({
 
 export type Contact = typeof Contact.Type;
 
-export const ContactList = Schema.Struct({
-  id: EntityId,
-  name: EntityName,
-  createdAt: Timestamp,
+/** Whether a list's mail is marketing, which an address may leave all of at once, or service. */
+export const ListCategory = Schema.Literals(["marketing", "product", "service"]);
+
+export type ListCategory = typeof ListCategory.Type;
+
+const listFields = { id: EntityId, name: EntityName, createdAt: Timestamp };
+
+/** A lasting kind of mail, which an opt-out leaves (ADR-0048). */
+const TopicList = Schema.Struct({
+  ...listFields,
+  kind: Schema.Literal("topic"),
+  category: ListCategory,
 });
+
+/** A list built for some sends of one topic, whose category it has: its opt-outs leave the topic. */
+const SegmentList = Schema.Struct({
+  ...listFields,
+  kind: Schema.Literal("segment"),
+  category: ListCategory,
+  topicId: EntityId,
+});
+
+export const ContactList = Schema.Union([TopicList, SegmentList]);
 
 export type ContactList = typeof ContactList.Type;
 
@@ -622,9 +640,12 @@ export type PendingConfirmation = typeof PendingConfirmation.Type;
 
 /**
  * Account-list presence is always reported: `null` means SES has no entry. `optOuts` names the
- * lists the address left, which may not mail it (ADR-0045). `leftAllLists` marks an address that
- * opted out before that, which no list may mail but those in `rejoined`, joined again on consent
- * since (ADR-0047). The local suppression is an optional key because it may not exist.
+ * topics the address left, which none of their lists may mail (ADR-0045, ADR-0048); a segment's ID
+ * there is from before ADR-0048 and counts no more. `leftAllLists` marks an address that opted out
+ * before ADR-0045, which no list may mail but those of the topics in `rejoined`, joined again on
+ * consent since (ADR-0047). `leftAllMarketing` keeps every marketing list away but those of the
+ * topics in `rejoinedMarketing` (ADR-0048). The local suppression is an optional key because it
+ * may not exist.
  */
 export const AddressRecord = Schema.Struct({
   email: ListedEmailAddress,
@@ -632,6 +653,8 @@ export const AddressRecord = Schema.Struct({
   optOuts: Schema.Array(EntityId),
   leftAllLists: Schema.Boolean,
   rejoined: Schema.Array(EntityId),
+  leftAllMarketing: Schema.Boolean,
+  rejoinedMarketing: Schema.Array(EntityId),
   suppression: Schema.optionalKey(
     Schema.Struct({
       reason: SuppressionReason,
@@ -662,9 +685,11 @@ export const CreateContactPayload = Schema.Struct({
 
 export type CreateContactPayload = typeof CreateContactPayload.Type;
 
-export const CreateListPayload = Schema.Struct({
-  name: EntityName,
-});
+/** A topic names its category; a segment names its topic and takes the topic's category. */
+export const CreateListPayload = Schema.Union([
+  Schema.Struct({ name: EntityName, kind: Schema.Literal("topic"), category: ListCategory }),
+  Schema.Struct({ name: EntityName, kind: Schema.Literal("segment"), topicId: EntityId }),
+]);
 
 export type CreateListPayload = typeof CreateListPayload.Type;
 

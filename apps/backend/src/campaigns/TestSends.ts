@@ -7,6 +7,7 @@ import { accepted, failureOutcomes, Mail, Mailer } from "../sending/Mailer.ts";
 import { SendGuard } from "../sending/SendGuard.ts";
 import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
+import { scopeOf } from "../storage/Lists.ts";
 import { chooseCopy } from "./Copies.ts";
 
 import type { MessageContent } from "../sending/Message.ts";
@@ -32,6 +33,7 @@ export const sendTest = Effect.fn("TestSends.sendTest")(function* (
   const guard = yield* SendGuard;
   const mailer = yield* Mailer;
   const campaign = yield* campaigns.getSummary(campaignId);
+  const scope = scopeOf(yield* audience.getList(campaign.listId));
   const copy = yield* chooseCopy(campaign, payload.as, payload.variant);
   const allowance = yield* guard.current;
 
@@ -47,17 +49,16 @@ export const sendTest = Effect.fn("TestSends.sendTest")(function* (
   for (const email of payload.to) {
     // The campaign's list: the copy stands in for the campaign's mail, and its unsubscribe link
     // works as the campaign's would, for the test address, never for the contact it renders as.
-    const status = yield* audience.addressStatus(email, campaign.listId);
+    const status = yield* audience.addressStatus(email, scope);
 
     if (status !== "mailable") {
       prepared.push({ email, skipped: status });
       continue;
     }
 
-    const unsubscribeUrl = yield* unsubscribeLink({
-      mailbox: email,
-      listId: campaign.listId,
-    }).pipe(Effect.orDie);
+    const unsubscribeUrl = yield* unsubscribeLink({ mailbox: email, listId: scope.topicId }).pipe(
+      Effect.orDie,
+    );
 
     const content = yield* copy.render(unsubscribeUrl);
 

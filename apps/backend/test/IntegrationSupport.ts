@@ -45,6 +45,7 @@ import { feedbackRedelivery } from "../src/feedback/Feedback.ts";
 import { encodeDispatchMessage } from "../src/sending/Dispatch.ts";
 
 import type { AddressStatus } from "@emailer/api/Schemas";
+import type { OptOutScope } from "../src/storage/Lists.ts";
 import type { TableOperations } from "../src/storage/Items.ts";
 
 const simulatorHost = "@simulator.amazonses.com";
@@ -874,15 +875,21 @@ export type LiveStorage = ReturnType<typeof audienceOperations> &
   ReturnType<typeof mailboxFeedbackWrites> &
   ReturnType<typeof feedbackWrites>;
 
+/** A list ID's scope, for a list the test never creates: a deleted or unknown one is a topic. */
+export const marketingTopic = (topicId: string): OptOutScope => ({
+  topicId,
+  category: "marketing",
+});
+
 const statusDeadline = "60 seconds";
 
 export const awaitAddressStatus = (
   storage: LiveStorage,
   email: string,
-  listId: string,
+  scope: OptOutScope,
   expected: AddressStatus,
 ) =>
-  storage.addressStatus(email, listId).pipe(
+  storage.addressStatus(email, scope).pipe(
     Effect.repeat({
       schedule: Schedule.spaced("3 seconds"),
       until: (status: AddressStatus) => status === expected,

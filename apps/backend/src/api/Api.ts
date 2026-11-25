@@ -63,7 +63,9 @@ const listsHandlers = HttpApiBuilder.group(EmailerApi, "lists", (handlers) =>
       update: (request) => audience.renameList(request.params.id, request.payload.name),
       remove: (request) => audience.deleteList(request.params.id),
       listMembers: (request) =>
-        audience.listMembers(request.params.listId, pageOf(request.query), request.query.cursor),
+        audience
+          .listMembers(request.params.listId, pageOf(request.query), request.query.cursor)
+          .pipe(Effect.map(({ page }) => page)),
       addContact: (request) => Lists.addContact(request.params.listId, request.params.contactId),
       removeContact: (request) =>
         audience.removeMember(request.params.listId, request.params.contactId),
