@@ -22,3 +22,8 @@ The unsubscribe page's two states on the test stage (screenshots), the key files
 ## Open questions
 
 - The operator's final mapping (orchestrator), after his answers on the product topics.
+
+## Settled findings
+
+- medium bug: `topicOf` reads eventually consistently, so an opt-out right after a segment's creation could miss the item and record the segment's own ID, which no check reads — investigated: links minted from now on name the topic, and a missed read of a topic records that same ID; links already sent name segments created days before. What remains is an API opt-out within about a second of the segment's creation, through a key created in between, which no operator flow produces.
+- medium bug: the decision raises steady-state cost (status read and unanswered sign-ups +1 RRU, opt-outs +0.5 RRU plus one serial round trip, test sends +1 RRU) against ADR-0032 — open: asked the operator (task 4797) whether the key carries each list's topic and category, which makes status, sign-ups and API opt-outs cost what they do today, and whether ADR-0032 takes an exception for the click and test-send reads that links already sent require.
