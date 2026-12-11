@@ -66,7 +66,9 @@ export const dispatchQueue = AWS.SQS.Queue(
 export const scheduleGroup = AWS.Scheduler.ScheduleGroup("Schedules", {});
 
 /**
- * Role EventBridge Scheduler assumes to send a wake-up to the dispatch queue.
+ * Role EventBridge Scheduler assumes to send a wake-up to the dispatch queue. Every pending
+ * schedule stores its ARN, so the stack owns it rather than the role the CreateSchedule binding
+ * would generate (ADR-0050).
  */
 export const schedulerRole = AWS.IAM.Role(
   "SchedulerRole",

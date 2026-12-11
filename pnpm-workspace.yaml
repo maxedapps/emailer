@@ -3,18 +3,18 @@ packages:
   - packages/*
 
 catalog:
-  "@alchemy.run/aws": 2.0.0-beta.87
-  "@alchemy.run/cloudflare": 2.0.0-beta.87
-  "@alchemy.run/test": 2.0.0-beta.87
-  "@distilled.cloud/aws": 1.0.0-rc.20
-  "@effect/platform-node": 4.1.4
+  "@alchemy.run/aws": 2.0.0-beta.88
+  "@alchemy.run/cloudflare": 2.0.0-beta.88
+  "@alchemy.run/test": 2.0.0-beta.88
+  "@distilled.cloud/aws": 1.0.0-rc.23
+  "@effect/platform-node": 4.2.1
   "@effect/tsgo": 0.69.0
-  "@effect/vitest": 4.1.4
+  "@effect/vitest": 4.2.1
   "@oxlint/plugins": 1.93.0
   "@types/node": 24.19.2
-  alchemy: 2.0.0-beta.87
+  alchemy: 2.0.0-beta.88
   csv-parse: 7.0.3
-  effect: 4.1.4
+  effect: 4.2.1
   knip: 6.45.1
   liquidjs: 10.30.1
   marked: 18.2.0
@@ -35,9 +35,13 @@ packageImportMethod: copy
 packageExtensions:
   # Alchemy's Cloudflare tooling pulls in capnp-es, whose optional compiler
   # integration uses the pre-native TypeScript API. Isolate that compiler.
-  "@alchemy.run/cloudflare-runtime@2.0.0-beta.87":
+  "@alchemy.run/cloudflare-runtime@2.0.0-beta.88":
     dependencies:
       typescript: 6.0.3
+overrides:
+  # Alchemy 2.0.0-beta.88 ships @distilled.cloud 1.0.0-rc.23 with Effect 4.2,
+  # but rc.23 still declares effect ~4.1.7.
+  "@distilled.cloud/*@1.0.0-rc.23>effect:peer": ~4.2.0
 allowBuilds:
   msgpackr-extract@3.0.4: true
-  workerd@1.20261026.1: true
+  workerd@1.20261117.1: true

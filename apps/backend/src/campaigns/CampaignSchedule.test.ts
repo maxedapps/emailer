@@ -13,8 +13,6 @@ const runToken = "0195f0a0-1111-4222-8333-44444444e5d2";
 
 const sendAt = "2099-01-01T00:00:00.000Z";
 
-const queueArn = "arn:aws:sqs:eu-west-1:123456789012:jobs";
-
 interface AwsDouble {
   readonly created: Array<AWS.Scheduler.CreateScheduleRequest>;
   readonly failCreate: (error: scheduler.CreateScheduleError) => void;
@@ -47,7 +45,7 @@ const awsDouble = (): AwsDouble => {
   };
 };
 
-const adapterFor = (aws: AwsDouble) => campaignSchedule(aws.create, Effect.succeed(queueArn));
+const adapterFor = (aws: AwsDouble) => campaignSchedule(aws.create);
 
 describe("campaignSchedule", () => {
   it.effect("creates a generation-named one-shot schedule that deletes itself after it fires", () =>
@@ -66,9 +64,8 @@ describe("campaignSchedule", () => {
       expect(request?.ScheduleExpression).toBe(`at(${sendAt.slice(0, 19)})`);
       expect(request?.ScheduleExpressionTimezone).toBe("UTC");
       expect(request?.ActionAfterCompletion).toBe("DELETE");
-      expect(request?.Target.Arn).toBe(queueArn);
-      expect(request?.Target.Input).toBe(yield* encodeDispatchMessage({ campaignId, runToken }));
-      expect(yield* decodeDispatchMessage(request?.Target.Input ?? "")).toStrictEqual({
+      expect(request?.Target?.Input).toBe(yield* encodeDispatchMessage({ campaignId, runToken }));
+      expect(yield* decodeDispatchMessage(request?.Target?.Input ?? "")).toStrictEqual({
         campaignId,
         runToken,
       });

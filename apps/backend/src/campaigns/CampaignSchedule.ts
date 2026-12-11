@@ -15,24 +15,22 @@ export const campaignSchedule = (
   createSchedule: (
     request: AWS.Scheduler.CreateScheduleRequest,
   ) => Effect.Effect<scheduler.CreateScheduleOutput, scheduler.CreateScheduleError>,
-  queueArn: Effect.Effect<string>,
 ) =>
   ({
     create: (campaignId: string, runToken: string, sendAt: string) =>
       encodeDispatchMessage({ campaignId, runToken }).pipe(
         Effect.orDie,
         Effect.flatMap((Input) =>
-          Effect.flatMap(queueArn, (Arn) =>
-            createSchedule({
-              Name: runToken,
-              // at() takes seconds; the contract's timestamp carries milliseconds.
-              ScheduleExpression: `at(${sendAt.slice(0, 19)})`,
-              ScheduleExpressionTimezone: "UTC",
-              ActionAfterCompletion: "DELETE",
-              ClientToken: runToken,
-              Target: { Arn, Input },
-            }),
-          ),
+          createSchedule({
+            Name: runToken,
+            // at() takes seconds; the contract's timestamp carries milliseconds.
+            ScheduleExpression: `at(${sendAt.slice(0, 19)})`,
+            ScheduleExpressionTimezone: "UTC",
+            ActionAfterCompletion: "DELETE",
+            ClientToken: runToken,
+            // The binding fills in the dispatch queue's ARN and the execution role.
+            Target: { Input },
+          }),
         ),
         Effect.mapError(unavailable(SchedulerUnavailable, "schedule")),
         Effect.asVoid,
@@ -48,12 +46,11 @@ export class CampaignSchedule extends Context.Service<CampaignSchedule>()(
   "emailer/backend/CampaignSchedule",
   {
     make: Effect.gen(function* () {
-      const group = yield* scheduleGroup;
-      const queue = yield* dispatchQueue;
-
       return campaignSchedule(
-        yield* AWS.Scheduler.CreateSchedule(yield* schedulerRole, group),
-        yield* queue.queueArn,
+        yield* AWS.Scheduler.CreateSchedule(yield* dispatchQueue, {
+          group: yield* scheduleGroup,
+          role: yield* schedulerRole,
+        }),
       );
     }),
   },
