@@ -29,8 +29,6 @@ saveExact: true
 engineStrict: true
 strictPeerDependencies: true
 verifyDepsBeforeRun: error
-# The Effect integration patches local binaries; never modify shared store files.
-packageImportMethod: copy
 
 packageExtensions:
   # Alchemy's Cloudflare tooling pulls in capnp-es, whose optional compiler
