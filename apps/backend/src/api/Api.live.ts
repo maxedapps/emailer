@@ -312,6 +312,85 @@ export const apiSuite = (test: LiveTest) => {
     );
 
     test(
+      "leaves out the members an excluded list reaches, keeping one who left it, in the check and the send",
+      Effect.gen(function* () {
+        const settings = yield* configuration;
+        const client = yield* makeEmailerClient(settings.apiUrl, settings.token);
+        const storage = yield* liveStorage(settings.tableName);
+        const quota = yield* accountSendQuota;
+        const timeout = campaignStateTimeout(3, quota?.MaxSendRate);
+        const runId = yield* newIdentifier;
+        const readers = yield* client.lists.create({ payload: { name: `readers-${runId}` } });
+        const updates = yield* client.lists.create({ payload: { name: `updates-${runId}` } });
+
+        const reader = (n: number) =>
+          client.contacts.create({ payload: { email: simulator("success", runId, n) } });
+
+        const onlyReader = yield* reader(0);
+        const onBoth = yield* reader(1);
+        const leftUpdates = yield* reader(2);
+
+        for (const contact of [onlyReader, onBoth, leftUpdates]) {
+          yield* client.lists.addContact({ params: { listId: readers.id, contactId: contact.id } });
+        }
+
+        for (const contact of [onBoth, leftUpdates]) {
+          yield* client.lists.addContact({ params: { listId: updates.id, contactId: contact.id } });
+        }
+
+        yield* storage.optOut({ email: leftUpdates.email, listId: updates.id });
+
+        const payload = {
+          listId: readers.id,
+          subject: `Emailer exclusion ${runId}`,
+          text: `Three simulator readers, one also on the excluded list, for campaign ${runId}.${textFooter}`,
+        };
+
+        expect(
+          yield* Effect.flip(
+            client.campaigns.create({
+              payload: { ...payload, excludeLists: [yield* newIdentifier] },
+            }),
+          ),
+        ).toBeInstanceOf(Errors.ListNotFound);
+
+        const campaign = yield* client.campaigns.create({
+          payload: { ...payload, excludeLists: [updates.id] },
+        });
+
+        expect(
+          (yield* client.campaigns.get({ params: { id: campaign.id } })).excludeLists,
+        ).toStrictEqual([updates.id]);
+
+        expect(
+          yield* client.campaigns.check({ params: { id: campaign.id }, payload: {} }),
+        ).toMatchObject({
+          members: 3,
+          filteredOut: 0,
+          excluded: 1,
+          rendered: { [Schemas.defaultCopy]: 2 },
+        });
+
+        yield* sendToSimulatorList(client, readers.id, campaign.id);
+
+        const completed = yield* awaitCampaignState(client, campaign.id, "completed", timeout);
+
+        expect(completed.submission).toMatchObject({
+          state: "completed",
+          progress: { accepted: 2, rejected: 0, uncertain: 0, skipped: 0 },
+        });
+
+        const rows = yield* sendRows(campaign.id);
+
+        expect(new Set(rows.map((row) => row.contactId))).toStrictEqual(
+          new Set([onlyReader.id, leftUpdates.id]),
+        );
+        expect(rows.every((row) => row.state === "accepted")).toBe(true);
+      }),
+      sendTestTimeout,
+    );
+
+    test(
       "schedules two simulator contacts for the next whole minute, fires, and accepts both rows",
       Effect.gen(function* () {
         const settings = yield* configuration;

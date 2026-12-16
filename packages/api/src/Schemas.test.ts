@@ -126,7 +126,7 @@ describe("CreateCampaignPayload", () => {
     text: "Hello",
   };
 
-  it.each(["html", "filter"])(
+  it.each(["html", "filter", "excludeLists"])(
     "refuses an explicit undefined %s, which carries no meaning",
     (key) => {
       expect(
@@ -202,13 +202,24 @@ describe("UpdateContactPayload", () => {
   });
 });
 
+describe("ExcludedLists", () => {
+  const decode = Schema.decodeUnknownResult(Schemas.ExcludedLists);
+
+  const list = "0195f0a0-1111-4222-8333-44444444a2b1";
+
+  it("refuses a list named twice, and no list at all, which a removal says with null", () => {
+    expect(Result.isFailure(decode([list, list]))).toBe(true);
+    expect(Result.isFailure(decode([]))).toBe(true);
+  });
+});
+
 describe("UpdateCampaignPayload", () => {
   const decode = Schema.decodeUnknownResult(Schemas.UpdateCampaignPayload);
 
   it("keeps an absent field absent and an explicit null as null", () => {
     expect(decode({})).toStrictEqual(Result.succeed({}));
-    expect(decode({ html: null, filter: null })).toStrictEqual(
-      Result.succeed({ html: null, filter: null }),
+    expect(decode({ html: null, filter: null, excludeLists: null })).toStrictEqual(
+      Result.succeed({ html: null, filter: null, excludeLists: null }),
     );
   });
 

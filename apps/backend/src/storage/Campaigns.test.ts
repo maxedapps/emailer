@@ -11,7 +11,7 @@ import {
   RunSuperseded,
   SettlementNotApplied,
 } from "./Campaigns.ts";
-import { str, strMap, tableLogicalId } from "./Items.ts";
+import { str, strMap, strSet, tableLogicalId } from "./Items.ts";
 import {
   campaignId,
   cancelled,
@@ -37,6 +37,8 @@ const operationsFor = (table: Table) => campaignOperations(primitivesFor(table))
 const physicalName = "emailer-test-EmailerData-9f3c";
 
 const otherCampaignId = "0195f0a0-1111-4222-8333-4444444ca40a";
+
+const otherListId = "0195f0a0-1111-4222-8333-44444444a2b1";
 
 const olderCreatedAt = "2026-09-10T10:00:00.000Z";
 
@@ -109,6 +111,7 @@ interface StoredCampaignFields {
   readonly runBounced?: number | undefined;
   readonly runComplained?: number | undefined;
   readonly filter?: Schemas.ContactAttributes;
+  readonly excludeLists?: Schemas.ExcludedLists;
 }
 
 const meta = (fields: StoredCampaignFields): dynamodb.AttributeMap => {
@@ -143,7 +146,11 @@ const meta = (fields: StoredCampaignFields): dynamodb.AttributeMap => {
     ],
   );
 
-  return fields.filter === undefined ? item : { ...item, filter: strMap(fields.filter) };
+  const filtered = fields.filter === undefined ? item : { ...item, filter: strMap(fields.filter) };
+
+  return fields.excludeLists === undefined
+    ? filtered
+    : { ...filtered, excludeLists: strSet(fields.excludeLists) };
 };
 
 const body = (html?: string, stored: dynamodb.AttributeMap = {}) => ({
@@ -455,13 +462,15 @@ describe("campaign records", () => {
     }),
   );
 
-  it.effect("projects a stored filter into the campaign", () =>
+  it.effect("projects a stored filter and excluded lists into the campaign", () =>
     Effect.gen(function* () {
       const { storage } = withStorage({
         getItem: [
           noRoutes,
           Effect.succeed({ Item: body() }),
-          Effect.succeed({ Item: meta({ state: "draft", filter: { plan: "pro" } }) }),
+          Effect.succeed({
+            Item: meta({ state: "draft", filter: { plan: "pro" }, excludeLists: [otherListId] }),
+          }),
         ],
       });
 
@@ -473,6 +482,7 @@ describe("campaign records", () => {
         submission: { state: "draft" },
         text: "Body",
         filter: { plan: "pro" },
+        excludeLists: [otherListId],
       });
     }),
   );
@@ -867,6 +877,25 @@ describe("createCampaign", () => {
       expect(table.putItemRequests[1]?.ConditionExpression).toBe("attribute_not_exists(pk)");
       expect(table.putItemRequests[1]?.Item?.["sk"]).toStrictEqual({ S: "META" });
       expect(table.putItemRequests[1]?.Item).not.toHaveProperty("text");
+      expect(table.putItemRequests[1]?.Item).not.toHaveProperty("excludeLists");
+    }),
+  );
+
+  it.effect("stores the excluded lists on META as a string set", () =>
+    Effect.gen(function* () {
+      const { table, storage } = withStorage({ putItem: [succeeded, succeeded] });
+
+      yield* storage.createCampaign({
+        id: campaignId,
+        listId,
+        subject: "Release",
+        text: "Body",
+        createdAt,
+        submission: { state: "draft" },
+        excludeLists: [otherListId],
+      });
+
+      expect(table.putItemRequests[1]?.Item?.["excludeLists"]).toStrictEqual({ SS: [otherListId] });
     }),
   );
 
@@ -919,6 +948,7 @@ describe("updateDraft", () => {
           subject: "New",
           html: "<p>Body</p>",
           filter: { plan: "pro" },
+          excludeLists: [otherListId],
         });
 
         expect(table.getItemRequests).toHaveLength(0);
@@ -926,16 +956,19 @@ describe("updateDraft", () => {
           {
             Update: {
               ...draftCheck.ConditionCheck,
-              UpdateExpression: "SET #subject = :subject, #filter = :filter",
+              UpdateExpression:
+                "SET #subject = :subject, #filter = :filter, #excludeLists = :excludeLists",
               ExpressionAttributeNames: {
                 "#state": "state",
                 "#subject": "subject",
                 "#filter": "filter",
+                "#excludeLists": "excludeLists",
               },
               ExpressionAttributeValues: {
                 ":draft": { S: "draft" },
                 ":subject": { S: "New" },
                 ":filter": { M: { plan: { S: "pro" } } },
+                ":excludeLists": { SS: [otherListId] },
               },
             },
           },
@@ -956,11 +989,16 @@ describe("updateDraft", () => {
     Effect.gen(function* () {
       const { table, storage } = withStorage({ transactWriteItems: [succeeded] });
 
-      yield* storage.updateDraft(campaignId, { text: "New", html: null, filter: null });
+      yield* storage.updateDraft(campaignId, {
+        text: "New",
+        html: null,
+        filter: null,
+        excludeLists: null,
+      });
 
       const [update, bodyUpdate] = table.transactionRequests[0]?.TransactItems ?? [];
 
-      expect(update?.Update?.UpdateExpression).toBe("REMOVE #filter");
+      expect(update?.Update?.UpdateExpression).toBe("REMOVE #filter, #excludeLists");
       expect(update?.Update?.ExpressionAttributeValues).toStrictEqual({ ":draft": { S: "draft" } });
       expect(bodyUpdate?.Update).toMatchObject({
         UpdateExpression: "SET #text = :text REMOVE #html",
@@ -1525,6 +1563,7 @@ describe("beginRun", () => {
         subject: "Release",
         cursor: contactId,
         filter: undefined,
+        excludeLists: undefined,
         run: { accepted: 0, bounced: 0, complained: 0 },
       });
       expect(table.updateItemRequests[0]).toStrictEqual({
@@ -1544,36 +1583,40 @@ describe("beginRun", () => {
     }),
   );
 
-  it.effect("projects the filter and run deltas from the counters minus the run baselines", () =>
-    Effect.gen(function* () {
-      const { storage } = withStorage({
-        updateItem: [
-          Effect.succeed({
-            Attributes: meta({
-              state: "sending",
-              queuedAt,
-              startedAt,
-              runToken,
-              accepted: 10,
-              bounced: 4,
-              complained: 2,
-              runAccepted: 3,
-              runBounced: 1,
-              runComplained: 0,
-              filter: { plan: "pro" },
+  it.effect(
+    "projects the filter, the excluded lists and run deltas from the counters minus the run baselines",
+    () =>
+      Effect.gen(function* () {
+        const { storage } = withStorage({
+          updateItem: [
+            Effect.succeed({
+              Attributes: meta({
+                state: "sending",
+                queuedAt,
+                startedAt,
+                runToken,
+                accepted: 10,
+                bounced: 4,
+                complained: 2,
+                runAccepted: 3,
+                runBounced: 1,
+                runComplained: 0,
+                filter: { plan: "pro" },
+                excludeLists: [otherListId],
+              }),
             }),
-          }),
-        ],
-      });
+          ],
+        });
 
-      expect(yield* storage.beginRun(campaignId, runToken, now)).toStrictEqual({
-        listId,
-        subject: "Release",
-        cursor: undefined,
-        filter: { plan: "pro" },
-        run: { accepted: 7, bounced: 3, complained: 2 },
-      });
-    }),
+        expect(yield* storage.beginRun(campaignId, runToken, now)).toStrictEqual({
+          listId,
+          subject: "Release",
+          cursor: undefined,
+          filter: { plan: "pro" },
+          excludeLists: [otherListId],
+          run: { accepted: 7, bounced: 3, complained: 2 },
+        });
+      }),
   );
 });
 

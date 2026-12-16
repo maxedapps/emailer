@@ -220,6 +220,7 @@ export const draftingSuite = (test: LiveTest) => {
         expect(check).toStrictEqual({
           members: 2,
           filteredOut: 0,
+          excluded: 0,
           skipped: { unsubscribed: 0, suppressed: 0, bouncing: 0 },
           rendered: { [Schemas.defaultCopy]: 2 },
           findings: [

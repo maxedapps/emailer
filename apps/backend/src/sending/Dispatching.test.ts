@@ -41,6 +41,10 @@ const runToken = "0195f0a0-1111-4222-8333-44444444e5d1";
 
 const listId = "0195f0a0-1111-4222-8333-44444444109e";
 
+const updatesList = "0195f0a0-1111-4222-8333-44444444a2b1";
+
+const customersList = "0195f0a0-1111-4222-8333-44444444a2b2";
+
 const createdAt = "2026-09-11T10:00:00.000Z";
 
 const memberA: Schemas.Contact = {
@@ -151,6 +155,11 @@ interface World {
   }>;
   readonly statusCalls: Array<string>;
   readonly filter: Schemas.ContactAttributes | undefined;
+  readonly excludeLists: Schemas.ExcludedLists | undefined;
+  /** Each membership of an excluded list as `<listId> <contactId>`. */
+  readonly excludedMembers: ReadonlySet<string>;
+  /** The contacts each membership read asked about. */
+  readonly membershipCalls: Array<ReadonlyArray<string>>;
   readonly run: RunFeedback;
 }
 
@@ -192,13 +201,29 @@ const storageLayer = (world: World): Layer.Layer<AudienceStore | CampaignStore> 
             ? { items }
             : { items, nextCursor: world.nextCursor };
         }),
-      addressStatus: (email, list) =>
+      memberships: (contactIds, lists) =>
+        Effect.sync(() => {
+          world.membershipCalls.push(contactIds);
+
+          return new Map(
+            contactIds.map((contactId) => [
+              contactId,
+              lists.filter((list) => world.excludedMembers.has(`${list} ${contactId}`)),
+            ]),
+          );
+        }),
+      addressState: (email) =>
         Effect.sync(() => {
           world.statusCalls.push(email);
 
-          return world.optOuts.has(`${email} ${list}`)
-            ? ("unsubscribed" as const)
-            : (world.statuses.get(email) ?? ("mailable" as const));
+          return {
+            optOuts: [...world.optOuts].flatMap((optOut) =>
+              optOut.startsWith(`${email} `) ? [optOut.slice(email.length + 1)] : [],
+            ),
+            leftAllLists: false,
+            rejoined: [],
+            mailbox: world.statuses.get(email) ?? ("mailable" as const),
+          };
         }),
     }),
     Layer.succeed(CampaignStore)({
@@ -240,6 +265,7 @@ const storageLayer = (world: World): Layer.Layer<AudienceStore | CampaignStore> 
               subject,
               cursor: world.cursor,
               filter: world.filter,
+              excludeLists: world.excludeLists,
               run: world.run,
             }),
       claimRecipient: (_id, token, contactId, recipient, variant, sendId) =>
@@ -458,6 +484,9 @@ interface Scenario {
   readonly nextCursor?: string;
   readonly cursor?: string;
   readonly filter?: Schemas.ContactAttributes;
+  readonly excludeLists?: Schemas.ExcludedLists;
+  /** Memberships of the excluded lists. */
+  readonly excludedMembers?: ReadonlyArray<readonly [listId: string, contactId: string]>;
   readonly text?: string;
   readonly html?: string | undefined;
   readonly variants?: ReadonlyArray<Schemas.Variant>;
@@ -531,6 +560,11 @@ const fixture = (scenario: Scenario = {}): Fixture => {
     listCalls: [],
     statusCalls: [],
     filter: scenario.filter,
+    excludeLists: scenario.excludeLists,
+    excludedMembers: new Set(
+      (scenario.excludedMembers ?? []).map(([list, contactId]) => `${list} ${contactId}`),
+    ),
+    membershipCalls: [],
     run: scenario.run ?? { accepted: 0, bounced: 0, complained: 0 },
   };
 
@@ -1336,12 +1370,79 @@ describe("runSlice", () => {
         expect(fix.world.rows.has(memberC.id)).toBe(false);
         expect(fix.world.counters.skipped).toBe(0);
         expect(fix.world.statusCalls).toStrictEqual([memberA.email]);
+        expect(fix.world.membershipCalls).toStrictEqual([]);
         expect(fix.guard.slots).toHaveLength(1);
         expect(fix.mailer.sent.map((message) => message.recipient)).toStrictEqual([memberA.email]);
         expect(fix.world.checkpoints).toMatchObject([{ previous: undefined, next: later }]);
         expect(fix.wake.messages).toStrictEqual([{ campaignId, runToken }]);
         expect(fix.world.completed).toBe(0);
       }),
+  );
+
+  it.effect(
+    "leaves out members on an excluded list they have not left, without a row, a pacing slot or a submission",
+    () =>
+      Effect.gen(function* () {
+        const fix = fixture({
+          members: [memberA, memberB, memberC],
+          excludeLists: [updatesList, customersList],
+          excludedMembers: [
+            [updatesList, memberB.id],
+            [customersList, memberB.id],
+            [customersList, memberC.id],
+          ],
+          optOuts: [[memberC.email, customersList]],
+        });
+
+        successOf(yield* runSliceNow(fix));
+
+        expect(fix.mailer.sent.map((message) => message.recipient)).toStrictEqual([
+          memberA.email,
+          memberC.email,
+        ]);
+        expect(fix.world.rows.has(memberB.id)).toBe(false);
+        expect(fix.world.counters).toStrictEqual({
+          accepted: 2,
+          rejected: 0,
+          uncertain: 0,
+          skipped: 0,
+        });
+        expect(fix.guard.slots).toHaveLength(2);
+        expect(fix.world.membershipCalls).toStrictEqual([[memberA.id, memberB.id, memberC.id]]);
+        expect(fix.world.completed).toBe(1);
+      }),
+  );
+
+  it.effect("reads the excluded lists only for the members the filter keeps", () =>
+    Effect.gen(function* () {
+      const fix = fixture({
+        members: [memberA, memberB, memberC],
+        filter: { plan: "pro" },
+        excludeLists: [updatesList],
+        excludedMembers: [[updatesList, memberA.id]],
+      });
+
+      successOf(yield* runSliceNow(fix));
+
+      expect(fix.world.membershipCalls).toStrictEqual([[memberA.id, memberB.id]]);
+      expect(fix.mailer.sent.map((message) => message.recipient)).toStrictEqual([memberB.email]);
+      expect(fix.world.statusCalls).toStrictEqual([memberA.email, memberB.email]);
+    }),
+  );
+
+  it.effect("still skips an unsubscribed member who is on no excluded list", () =>
+    Effect.gen(function* () {
+      const fix = fixture({
+        members: [memberA],
+        excludeLists: [updatesList],
+        optOuts: [[memberA.email, listId]],
+      });
+
+      successOf(yield* runSliceNow(fix));
+
+      expect(fix.world.skips).toStrictEqual([{ contactId: memberA.id, reason: "unsubscribed" }]);
+      expect(fix.mailer.sent).toHaveLength(0);
+    }),
   );
 
   it.effect("checkpoints at a filtered member when the next delay would overrun", () =>

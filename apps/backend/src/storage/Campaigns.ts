@@ -28,6 +28,7 @@ import {
   sendPrefix,
   str,
   strMap,
+  strSet,
   tableLogicalId,
   variantBodyKey,
 } from "./Items.ts";
@@ -57,6 +58,7 @@ const always = {
   subject: Schemas.CampaignSubject,
   createdAt: Schemas.Timestamp,
   filter: Schema.optionalKey(Schemas.ContactAttributes),
+  excludeLists: Schema.optionalKey(Schemas.ExcludedLists),
   ...Schemas.CampaignProgress.fields,
   ...Schemas.CampaignFeedback.fields,
   runAccepted: Schema.Int,
@@ -231,6 +233,7 @@ interface CampaignRun {
   readonly subject: string;
   readonly cursor: string | undefined;
   readonly filter: Schemas.ContactAttributes | undefined;
+  readonly excludeLists: Schemas.ExcludedLists | undefined;
   readonly run: {
     readonly accepted: number;
     readonly bounced: number;
@@ -352,17 +355,10 @@ const endedRunOf = (stored: CampaignRecord): EndedRun => ({
   ...countersOf(stored),
 });
 
-const summaryOf = (stored: CampaignRecord): Schemas.CampaignSummary => {
-  const summary = {
-    id: stored.id,
-    listId: stored.listId,
-    subject: stored.subject,
-    createdAt: stored.createdAt,
-    submission: submissionOf(stored),
-  };
-
-  return stored.filter === undefined ? summary : { ...summary, filter: stored.filter };
-};
+const summaryOf = (stored: CampaignRecord): Schemas.CampaignSummary => ({
+  ...Struct.pick(stored, ["id", "listId", "subject", "createdAt", "filter", "excludeLists"]),
+  submission: submissionOf(stored),
+});
 
 const stateName = { "#state": "state" };
 
@@ -904,6 +900,7 @@ export const campaignOperations = (
       subject: stored.subject,
       cursor: stored.cursor,
       filter: stored.filter,
+      excludeLists: stored.excludeLists,
       run: {
         accepted: stored.accepted - stored.runAccepted,
         bounced: stored.bounced - stored.runBounced,
@@ -1154,6 +1151,10 @@ export const campaignOperations = (
         change.filter === undefined || change.filter === null
           ? change.filter
           : strMap(change.filter),
+      excludeLists:
+        change.excludeLists === undefined || change.excludeLists === null
+          ? change.excludeLists
+          : strSet(change.excludeLists),
     });
 
     const body = fieldUpdate({

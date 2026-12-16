@@ -21,6 +21,8 @@ import type { CampaignControl, CancelSource, RunSource } from "../storage/Campai
 
 const listId = "0195f0a0-1111-4222-8333-44444444109e";
 
+const updatesList = "0195f0a0-1111-4222-8333-44444444a2b1";
+
 const otherListId = "0195f0a0-1111-4222-8333-44444444109f";
 
 const campaignId = "0195f0a0-1111-4222-8333-4444444ca409";
@@ -294,6 +296,43 @@ describe("create", () => {
     }),
   );
 
+  it.effect("refuses a campaign that excludes a list that does not exist", () =>
+    Effect.gen(function* () {
+      const fix = fixture();
+
+      const attempt = yield* runWith(
+        fix,
+        Campaigns.create({
+          listId,
+          subject: "Hi",
+          text: `There${footer}`,
+          excludeLists: [updatesList],
+        }),
+      );
+
+      expect(failureOf(attempt)).toStrictEqual(new Errors.ListNotFound());
+      expect(fix.recorded.calls).toStrictEqual([]);
+    }),
+  );
+
+  it.effect("stores a draft carrying the payload's excluded lists", () =>
+    Effect.gen(function* () {
+      const fix = fixture({ lists: [listId, updatesList] });
+
+      const payload = {
+        listId,
+        subject: "Hi",
+        text: `There${footer}`,
+        excludeLists: [updatesList] as const,
+      };
+
+      const created = successOf(yield* runWith(fix, Campaigns.create(payload)));
+
+      expect(fix.recorded.created).toMatchObject([{ excludeLists: [updatesList] }]);
+      expect(created).toMatchObject(payload);
+    }),
+  );
+
   it.effect("stores a draft carrying the payload's body and filter under a fresh id", () =>
     Effect.gen(function* () {
       const fix = fixture();
@@ -422,6 +461,33 @@ describe("update", () => {
 
       expect(fix.recorded.drafts).toStrictEqual([change]);
       expect(successOf(attempt)).toStrictEqual(draftCampaign);
+    }),
+  );
+
+  it.effect.each([
+    ["an excluded list", { excludeLists: [updatesList] as const }],
+    ["a new list", { listId: updatesList }],
+  ] as const)("refuses a change to %s that does not exist, writing nothing", ([_label, change]) =>
+    Effect.gen(function* () {
+      const fix = fixture();
+      const attempt = yield* runWith(fix, Campaigns.update(campaignId, change));
+
+      expect(failureOf(attempt)).toStrictEqual(new Errors.ListNotFound());
+      expect(fix.recorded.drafts).toStrictEqual([]);
+    }),
+  );
+
+  it.effect("writes a change to existing excluded lists, and their removal", () =>
+    Effect.gen(function* () {
+      const fix = fixture({ lists: [listId, updatesList] });
+
+      yield* runWith(fix, Campaigns.update(campaignId, { excludeLists: [updatesList] }));
+      yield* runWith(fix, Campaigns.update(campaignId, { excludeLists: null }));
+
+      expect(fix.recorded.drafts).toStrictEqual([
+        { excludeLists: [updatesList] },
+        { excludeLists: null },
+      ]);
     }),
   );
 

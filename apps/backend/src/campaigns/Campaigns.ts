@@ -11,16 +11,20 @@ import { CampaignStore } from "../storage/Campaigns.ts";
 
 import type { CampaignControl } from "../storage/Campaigns.ts";
 
+/** Read only to answer NotFound for a list that does not exist: the campaign's or one it excludes. */
+const listsExist = Effect.fn("Campaigns.listsExist")(function* (listIds: ReadonlyArray<string>) {
+  const audience = yield* AudienceStore;
+
+  yield* Effect.forEach(listIds, (listId) => audience.getList(listId), { discard: true });
+});
+
 export const create = Effect.fn("Campaigns.create")(function* (
   payload: Schemas.CreateCampaignPayload,
 ) {
-  const audience = yield* AudienceStore;
   const campaigns = yield* CampaignStore;
 
   yield* validateParts(payload);
-
-  // Read only to answer NotFound for a list that does not exist.
-  yield* audience.getList(payload.listId);
+  yield* listsExist([payload.listId, ...(payload.excludeLists ?? [])]);
 
   const id = yield* newIdentifier;
   const createdAt = yield* nowIso;
@@ -33,23 +37,22 @@ export const create = Effect.fn("Campaigns.create")(function* (
 });
 
 /**
- * Edits a draft's own copy and settings, each given part validated as a template first: absent fields keep their value, and null removes the HTML
- * body or the filter. Only while it is still a draft; a campaign that left draft or was deleted
- * meanwhile is refused, as found.
+ * Edits a draft's own copy and settings, each given part validated as a template first: absent
+ * fields keep their value, and null removes the HTML body, the filter or the excluded lists. Only
+ * while it is still a draft; a campaign that left draft or was deleted meanwhile is refused, as
+ * found.
  */
 export const update = Effect.fn("Campaigns.update")(function* (
   campaignId: string,
   change: Schemas.UpdateCampaignPayload,
 ) {
-  const audience = yield* AudienceStore;
   const campaigns = yield* CampaignStore;
 
   yield* validateParts(change);
-
-  // Read only to answer NotFound for a list that does not exist.
-  if (change.listId !== undefined) {
-    yield* audience.getList(change.listId);
-  }
+  yield* listsExist([
+    ...(change.listId === undefined ? [] : [change.listId]),
+    ...(change.excludeLists ?? []),
+  ]);
 
   yield* campaigns.updateDraft(campaignId, change);
 

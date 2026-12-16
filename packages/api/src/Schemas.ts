@@ -73,6 +73,24 @@ export const EntityId = Schema.String.check(Schema.isUUID(4));
 
 export type EntityId = typeof EntityId.Type;
 
+/** Lists, each named once: they are stored as a string set, which DynamoDB refuses with a value twice. */
+const DistinctListIds = Schema.NonEmptyArray(EntityId).check(
+  Schema.makeFilter((lists: ReadonlyArray<string>) =>
+    new Set(lists).size === lists.length ? undefined : "Expected each list at most once",
+  ),
+);
+
+/**
+ * The most lists one campaign leaves out. Each costs a membership read for every member the
+ * campaign considers (ADR-0052).
+ */
+export const maxExcludedLists = 5;
+
+/** The lists whose people a campaign leaves out, unless they left that list (ADR-0052). */
+export const ExcludedLists = DistinctListIds.check(Schema.isMaxLength(maxExcludedLists));
+
+export type ExcludedLists = typeof ExcludedLists.Type;
+
 export const Timestamp = Schema.String.check(
   Schema.isPattern(isoUtcPattern, { message: "Expected an ISO-8601 UTC timestamp" }),
   // Parsing alone can roll an impossible calendar date into the next month.
@@ -325,6 +343,7 @@ export const CampaignSummary = Schema.Struct({
   submission: CampaignSubmission,
   /** AND of attribute equalities; absent or `{}` means the whole list. */
   filter: Schema.optionalKey(ContactAttributes),
+  excludeLists: Schema.optionalKey(ExcludedLists),
 });
 
 export type CampaignSummary = typeof CampaignSummary.Type;
@@ -676,6 +695,7 @@ export const CreateCampaignPayload = Schema.Struct({
   language: Schema.optionalKey(Language),
   /** AND of attribute equalities; absent or `{}` means the whole list. */
   filter: Schema.optionalKey(ContactAttributes),
+  excludeLists: Schema.optionalKey(ExcludedLists),
 });
 
 export type CreateCampaignPayload = typeof CreateCampaignPayload.Type;
@@ -701,7 +721,8 @@ export type UpdateContactPayload = typeof UpdateContactPayload.Type;
 /**
  * A draft edit of the campaign's own copy and settings, with `UpdateContactPayload`'s convention:
  * absent leaves a field alone, and null removes an optional one — the HTML body, the language so
- * dates are English, or the filter so the campaign goes to the whole list. Variants are set and removed one at a time.
+ * dates are English, the filter so the campaign goes to the whole list, or the excluded lists so
+ * it leaves nobody out. Variants are set and removed one at a time.
  */
 export const UpdateCampaignPayload = Schema.Struct({
   listId: Schema.optionalKey(EntityId),
@@ -710,6 +731,7 @@ export const UpdateCampaignPayload = Schema.Struct({
   html: Schema.optionalKey(Schema.NullOr(CampaignHtml)),
   language: Schema.optionalKey(Schema.NullOr(Language)),
   filter: Schema.optionalKey(Schema.NullOr(ContactAttributes)),
+  excludeLists: Schema.optionalKey(Schema.NullOr(ExcludedLists)),
 });
 
 export type UpdateCampaignPayload = typeof UpdateCampaignPayload.Type;
@@ -928,12 +950,7 @@ export type ApiKey = typeof ApiKey.Type;
 
 export const CreateApiKeyPayload = Schema.Struct({
   name: EntityName,
-  // Stored as a string set, which DynamoDB refuses outright when it holds a value twice.
-  lists: Schema.NonEmptyArray(EntityId).check(
-    Schema.makeFilter((lists: ReadonlyArray<string>) =>
-      new Set(lists).size === lists.length ? undefined : "Expected each list at most once",
-    ),
-  ),
+  lists: DistinctListIds,
   confirmUrl: Schema.optionalKey(ConfirmUrl),
 });
 
@@ -1033,12 +1050,14 @@ export const CheckFinding = Schema.Union([
 export type CheckFinding = typeof CheckFinding.Type;
 
 /**
- * One page of a campaign check: how many members it read, how many the filter left out, how many
- * it would skip and why, how many it rendered per copy, and what it found. `nextCursor` continues.
+ * One page of a campaign check: how many members it read, how many the filter and the excluded
+ * lists left out, how many it would skip and why, how many it rendered per copy, and what it found.
+ * `nextCursor` continues.
  */
 export const CheckPage = Schema.Struct({
   members: Schema.Int,
   filteredOut: Schema.Int,
+  excluded: Schema.Int,
   skipped: Schema.Record(UnmailableStatus, Schema.Int),
   rendered: Schema.Record(CopyKey, Schema.Int),
   findings: Schema.Array(CheckFinding),

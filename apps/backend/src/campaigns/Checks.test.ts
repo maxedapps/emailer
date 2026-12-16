@@ -8,11 +8,11 @@ import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
 import { unusedAudience, unusedCampaigns } from "../storage/Testing.ts";
 
-import type { AddressStatus } from "@emailer/api/Schemas";
-
 const campaignId = "0195f0a0-1111-4222-8333-4444444ca409";
 
 const listId = "0195f0a0-1111-4222-8333-44444444109e";
+
+const updatesList = "0195f0a0-1111-4222-8333-44444444a2b1";
 
 const footer = "\n{{ unsubscribe_url }}\n{{ postal_address }}";
 
@@ -22,6 +22,7 @@ const campaign: Schemas.Campaign = {
   subject: "Release notes",
   text: `Hi {{ contact.name | default: "there" }}${footer}`,
   filter: { plan: "pro" },
+  excludeLists: [updatesList],
   createdAt: "2026-09-11T10:00:00.000Z",
   submission: { state: "draft" },
   variants: [{ key: "berlin", when: { city: "Berlin" } }],
@@ -62,9 +63,9 @@ const filtered = member(5, "Eve", { plan: "free" });
 
 const unsubscribed = member(6, "Fay", { plan: "pro" });
 
-const members = [renders, unreadable, unnamed, padded, filtered, unsubscribed];
+const excluded = member(7, "Gus", { plan: "pro" });
 
-const statuses = new Map<string, AddressStatus>([[unsubscribed.email, "unsubscribed"]]);
+const members = [renders, unreadable, unnamed, padded, filtered, unsubscribed, excluded];
 
 const configuration = Layer.succeed(ConfigProvider.ConfigProvider)(
   ConfigProvider.fromEnvRecord({
@@ -74,6 +75,7 @@ const configuration = Layer.succeed(ConfigProvider.ConfigProvider)(
 
 const fixture = () => {
   const reads: Array<string> = [];
+  const membershipReads: Array<ReadonlyArray<string>> = [];
 
   const layer = Layer.mergeAll(
     configuration,
@@ -86,7 +88,23 @@ const fixture = () => {
 
           return { items: members, nextCursor: "0195f0a0-1111-4222-8333-44444444c006" };
         }),
-      addressStatus: (email) => Effect.succeed(statuses.get(email) ?? ("mailable" as const)),
+      memberships: (contactIds, lists) =>
+        Effect.sync(() => {
+          membershipReads.push(contactIds);
+
+          return new Map(
+            contactIds.includes(excluded.id) && lists.includes(updatesList)
+              ? [[excluded.id, [updatesList]]]
+              : [],
+          );
+        }),
+      addressState: (email) =>
+        Effect.succeed({
+          optOuts: email === unsubscribed.email ? [listId] : [],
+          leftAllLists: false,
+          rejoined: [],
+          mailbox: "mailable",
+        }),
     }),
     Layer.succeed(CampaignStore)({
       ...unusedCampaigns,
@@ -107,12 +125,12 @@ const fixture = () => {
     }),
   );
 
-  return { layer, reads };
+  return { layer, reads, membershipReads };
 };
 
 describe("checkPage", () => {
   it.effect(
-    "renders every mailable member the filter keeps, naming failures, fallbacks and odd values",
+    "renders every mailable member the filter and the excluded lists keep, naming failures, fallbacks and odd values",
     () =>
       Effect.gen(function* () {
         const fix = fixture();
@@ -122,8 +140,9 @@ describe("checkPage", () => {
         }).pipe(Effect.provide(fix.layer));
 
         expect(page).toStrictEqual({
-          members: 6,
+          members: 7,
           filteredOut: 1,
+          excluded: 1,
           skipped: { unsubscribed: 1, suppressed: 0, bouncing: 0 },
           rendered: { berlin: 1, [Schemas.defaultCopy]: 2 },
           findings: [
@@ -149,6 +168,10 @@ describe("checkPage", () => {
           `members ${listId} 100 0195f0a0-1111-4222-8333-44444444c000`,
           "variant",
           "body",
+        ]);
+        // The excluded list is read once for the page, for the members the filter keeps.
+        expect(fix.membershipReads).toStrictEqual([
+          members.flatMap((one) => (one === filtered ? [] : [one.id])),
         ]);
       }),
   );

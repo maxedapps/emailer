@@ -265,7 +265,7 @@ export interface OptOutState {
 }
 
 /** The address item as a send or a sign-up decides on it: what it left, and its mailbox. */
-interface AddressState extends OptOutState {
+export interface AddressState extends OptOutState {
   readonly mailbox: Schemas.MailboxStatus;
 }
 
@@ -284,6 +284,10 @@ const unrecorded: AddressState = {
  */
 export const optedOutOf = (state: OptOutState, listId: string): boolean =>
   state.optOuts.includes(listId) || (state.leftAllLists && !state.rejoined.includes(listId));
+
+/** Whether an address takes mail from one list: an opt-out is the human's decision and answers first. */
+export const statusOn = (state: AddressState, listId: string): Schemas.AddressStatus =>
+  optedOutOf(state, listId) ? "unsubscribed" : state.mailbox;
 
 /**
  * Brings an address back onto a list it left: the list leaves its opt-outs and, for an address that
@@ -333,15 +337,18 @@ const expiryOf = (ttl: number): string => DateTime.formatIso(DateTime.makeUnsafe
 export const addressReads = (primitives: ReadPrimitives & QueryPrimitives) => {
   const { runQuery } = primitives;
 
-  /** An opt-out is the human's decision and answers ahead of the mail system's. */
+  /** Whether the address takes mail from one list (`statusOn`). */
   const addressStatus = Effect.fn("Storage.addressStatus")(function* (
     email: string,
     listId: string,
   ) {
-    const state = yield* readAddressState(primitives, "addressStatus", email);
-
-    return optedOutOf(state, listId) ? ("unsubscribed" as const) : state.mailbox;
+    return statusOn(yield* readAddressState(primitives, "addressStatus", email), listId);
   });
+
+  /** What the address left and whether its mailbox takes mail, for a send deciding on several lists. */
+  const addressState = Effect.fn("Storage.addressState")((email: string) =>
+    readAddressState(primitives, "addressState", email),
+  );
 
   /**
    * The address's whole partition in one strongly consistent query: its item, its consent records
@@ -390,7 +397,7 @@ export const addressReads = (primitives: ReadPrimitives & QueryPrimitives) => {
     ) satisfies Schemas.AddressRecord;
   });
 
-  return { addressStatus, addressRecord } as const;
+  return { addressStatus, addressState, addressRecord } as const;
 };
 
 /** No address item: there is nothing to clear. */

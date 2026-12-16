@@ -9,7 +9,8 @@ import { postalAddress } from "./Message.ts";
 import { RunAlerts } from "./RunAlerts.ts";
 import { SendGuard } from "./SendGuard.ts";
 import { compileCopy } from "./Templates.ts";
-import { chooseVariant, matchesAttributes } from "./Variants.ts";
+import { standings } from "./Recipients.ts";
+import { chooseVariant } from "./Variants.ts";
 import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
 import { operationTimeout } from "../storage/Items.ts";
@@ -99,6 +100,7 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
       subject,
       cursor: previous,
       filter,
+      excludeLists,
       run,
     } = yield* campaigns.beginRun(message.campaignId, message.runToken, yield* nowIso);
 
@@ -137,6 +139,7 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
     // they hold all run.
     const { routes } = yield* campaigns.getRoutes(message.campaignId);
     const postal = yield* postalAddress;
+    const standingOf = yield* standings({ listId, filter, excludeLists }, page.items);
 
     const copies = yield* Cache.make({
       capacity: Schemas.maxVariants + 1,
@@ -158,15 +161,16 @@ export const runSlice = Effect.fn("Dispatching.runSlice")(
         .pipe(Effect.andThen(wake.enqueue(message.campaignId, message.runToken)));
 
     for (const member of page.items) {
-      // A member the filter excludes is not a recipient, so it gets no row and no
-      // counter; re-paging re-evaluates the same pure function, so nothing needs
-      // recording; it sits before the status read so a miss costs no read.
-      if (filter !== undefined && !matchesAttributes(filter, member.attributes)) {
+      const status = yield* standingOf(member);
+
+      // A member the filter or an excluded list leaves out is not a recipient, so it gets no row and
+      // no counter; a redelivered page decides again from what it reads then, so nothing needs
+      // recording (ADR-0052).
+      if (status === "filtered" || status === "excluded") {
         lastProcessed = member.id;
         continue;
       }
 
-      const status = yield* audience.addressStatus(member.email, listId);
       const now = yield* nowIso;
 
       if (status !== "mailable") {

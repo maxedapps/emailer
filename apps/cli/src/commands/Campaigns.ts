@@ -1,5 +1,15 @@
 import * as Schemas from "@emailer/api/Schemas";
-import { DateTime, Effect, FileSystem, Option, Record, Schema, Stream } from "effect";
+import {
+  Array as Arr,
+  DateTime,
+  Effect,
+  FileSystem,
+  Option,
+  Record,
+  Schema,
+  Stream,
+  type Types,
+} from "effect";
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import { pathToFileURL } from "node:url";
 
@@ -105,6 +115,18 @@ const bodyOf = <E>(content: Content, head: Effect.Effect<DocumentHead, E>) => {
   );
 };
 
+/** `--exclude-list`, repeated once per list, none when absent. */
+const excludeListFlag = (description: string) =>
+  Flag.String("exclude-list").pipe(
+    Flag.withDescription(description),
+    Flag.withSchema(Schemas.EntityId),
+    Flag.between(0, Schemas.maxExcludedLists),
+  );
+
+/** The excluded lists as the API takes them: absent for none. */
+const excludedListsOf = (lists: ReadonlyArray<string>) =>
+  Arr.isReadonlyArrayNonEmpty(lists) ? Option.some(lists) : Option.none();
+
 const campaignsCreate = Command.make(
   "create",
   {
@@ -125,6 +147,9 @@ const campaignsCreate = Command.make(
       Flag.withSchema(Schemas.ContactAttributes),
       Flag.optional,
     ),
+    excludeLists: excludeListFlag(
+      `Leave out the people on this list, unless they left it; repeat for up to ${Schemas.maxExcludedLists} lists`,
+    ),
   },
   Effect.fn(function* (input) {
     const content = yield* chooseContent(input);
@@ -133,22 +158,24 @@ const campaignsCreate = Command.make(
       return yield* refuse("Pass --markdown, or --text with an optional --html");
     }
 
-    const payload = {
+    const payload: Types.Mutable<Schemas.CreateCampaignPayload> = {
       listId: input.list,
       subject: input.subject,
       ...(yield* bodyOf(content.value, Effect.succeed(headOf(input.subject, input.language)))),
       ...languageOf(input.language),
     };
 
-    yield* report(
-      yield* withClient((client) =>
-        client.campaigns.create({
-          payload: Option.isSome(input.filter)
-            ? { ...payload, filter: input.filter.value }
-            : payload,
-        }),
-      ),
-    );
+    if (Option.isSome(input.filter)) {
+      payload.filter = input.filter.value;
+    }
+
+    const excludeLists = excludedListsOf(input.excludeLists);
+
+    if (Option.isSome(excludeLists)) {
+      payload.excludeLists = excludeLists.value;
+    }
+
+    yield* report(yield* withClient((client) => client.campaigns.create({ payload })));
   }),
 ).pipe(
   Command.withDescription("Create a draft campaign"),
@@ -168,6 +195,11 @@ const campaignsCreate = Command.make(
         'emailer campaigns create --list 0195f0a0-1111-4222-8333-44444444109e --subject "Release notes" --text newsletter.txt --filter plan=pro --filter city=Berlin',
       description: "Create a draft that sends only to members matching every filter entry",
     },
+    {
+      command:
+        'emailer campaigns create --list 0195f0a0-1111-4222-8333-44444444109e --subject "Release notes" --markdown newsletter.md --exclude-list 0195f0a0-1111-4222-8333-44444444a2b1',
+      description: "Create a draft for a list that leaves out the people on another list",
+    },
   ]),
 );
 
@@ -178,6 +210,7 @@ interface CampaignChange {
   html?: string | null;
   language?: string;
   filter?: Schemas.ContactAttributes | null;
+  excludeLists?: Schemas.ExcludedLists | null;
 }
 
 const campaignsUpdate = Command.make(
@@ -203,6 +236,13 @@ const campaignsUpdate = Command.make(
     ),
     clearFilter: Flag.Boolean("clear-filter").pipe(
       Flag.withDescription("Remove the filter, so the draft goes to the whole list"),
+      Flag.withDefault(false),
+    ),
+    excludeLists: excludeListFlag(
+      `Replace the excluded lists; repeat for up to ${Schemas.maxExcludedLists} lists`,
+    ),
+    clearExcludeLists: Flag.Boolean("clear-exclude-lists").pipe(
+      Flag.withDescription("Remove the excluded lists, so the draft leaves nobody out"),
       Flag.withDefault(false),
     ),
   },
@@ -251,6 +291,14 @@ const campaignsUpdate = Command.make(
             change.filter = input.filter.value;
           }
 
+          const excludeLists = excludedListsOf(input.excludeLists);
+
+          if (input.clearExcludeLists) {
+            change.excludeLists = null;
+          } else if (Option.isSome(excludeLists)) {
+            change.excludeLists = excludeLists.value;
+          }
+
           return yield* client.campaigns.update({ params: { id: input.id }, payload: change });
         }),
       ),
@@ -267,6 +315,11 @@ const campaignsUpdate = Command.make(
     {
       command: "emailer campaigns update 0195f0a0-1111-4222-8333-4444444ca409 --clear-filter",
       description: "Send the draft to the whole list again",
+    },
+    {
+      command:
+        "emailer campaigns update 0195f0a0-1111-4222-8333-4444444ca409 --exclude-list 0195f0a0-1111-4222-8333-44444444a2b1",
+      description: "Leave out the people on another list, replacing any lists left out before",
     },
   ]),
 );
@@ -548,6 +601,7 @@ const summarize = (campaignId: string, pages: ReadonlyArray<Schemas.CheckPage>) 
   return {
     members: pages.reduce((sum, page) => sum + page.members, 0),
     filteredOut: pages.reduce((sum, page) => sum + page.filteredOut, 0),
+    excluded: pages.reduce((sum, page) => sum + page.excluded, 0),
     skipped: pages.reduce((sum, page) => Record.union(sum, page.skipped, add), noSkips),
     rendered: pages.reduce((sum, page) => Record.union(sum, page.rendered, add), noRenders),
     failures: findings.flatMap((finding) =>

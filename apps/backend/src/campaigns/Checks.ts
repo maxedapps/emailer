@@ -3,7 +3,8 @@ import { Cache, Effect } from "effect";
 
 import { postalAddress } from "../sending/Message.ts";
 import { compileCopy, contactValues } from "../sending/Templates.ts";
-import { chooseVariant, matchesAttributes } from "../sending/Variants.ts";
+import { standings } from "../sending/Recipients.ts";
+import { chooseVariant } from "../sending/Variants.ts";
 import { AudienceStore } from "../storage/Audience.ts";
 import { CampaignStore } from "../storage/Campaigns.ts";
 import { copyContent, placeholderUnsubscribeUrl } from "./Copies.ts";
@@ -44,10 +45,11 @@ const fieldFindings = (
 
 /**
  * One page of a dry run of the campaign: each member of its list is taken as a send takes them —
- * the filter, their standing, the copy the rules choose — and rendered, never sent. The render
- * fails as the send would skip the member, and every `contact.*` value the copy uses that is
- * missing (its fallback shows) or odd is named. Nothing is written; it reads the list page, one
- * address item per member, the rules once and each copy it renders once.
+ * the filter, the excluded lists, their standing, the copy the rules choose — and rendered, never
+ * sent. The render fails as the send would skip the member, and every `contact.*` value the copy
+ * uses that is missing (its fallback shows) or odd is named. Nothing is written; it reads the list
+ * page, the page's memberships of the excluded lists in one batch, one address item per member the
+ * filter keeps, the rules once and each copy it renders once.
  */
 export const checkPage = Effect.fn("Checks.checkPage")(function* (
   campaignId: string,
@@ -60,6 +62,7 @@ export const checkPage = Effect.fn("Checks.checkPage")(function* (
   const campaign = yield* campaigns.getSummary(campaignId);
   const page = yield* audience.listMembers(campaign.listId, checkPageSize, payload.cursor);
   const { routes } = yield* campaigns.getRoutes(campaignId);
+  const standingOf = yield* standings(campaign, page.items);
 
   const copies = yield* Cache.make({
     capacity: Schemas.maxVariants + 1,
@@ -75,14 +78,20 @@ export const checkPage = Effect.fn("Checks.checkPage")(function* (
   const rendered: Record<Schemas.CopyKey, number> = {};
   const findings: Array<Schemas.CheckFinding> = [];
   let filteredOut = 0;
+  let excluded = 0;
 
   for (const member of page.items) {
-    if (campaign.filter !== undefined && !matchesAttributes(campaign.filter, member.attributes)) {
+    const status = yield* standingOf(member);
+
+    if (status === "filtered") {
       filteredOut += 1;
       continue;
     }
 
-    const status = yield* audience.addressStatus(member.email, campaign.listId);
+    if (status === "excluded") {
+      excluded += 1;
+      continue;
+    }
 
     if (status !== "mailable") {
       skipped[status] += 1;
@@ -118,6 +127,7 @@ export const checkPage = Effect.fn("Checks.checkPage")(function* (
   return {
     members: page.items.length,
     filteredOut,
+    excluded,
     skipped,
     rendered,
     findings,

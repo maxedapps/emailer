@@ -294,6 +294,86 @@ describe("listMembers", () => {
   );
 });
 
+describe("memberships", () => {
+  const otherListId = "0195f0a0-1111-4222-8333-44444444a2b1";
+
+  const strangerId = "0195f0a0-1111-4222-8333-44444444c002";
+
+  const otherContactId = "0195f0a0-1111-4222-8333-44444444c003";
+
+  const between = (list: string) => ({
+    KeyConditionExpression: "pk = :pk AND sk BETWEEN :first AND :last",
+    ExpressionAttributeValues: {
+      ":pk": { S: `LIST#${list}` },
+      ":first": { S: `MEMBER#${contactId}` },
+      ":last": { S: `MEMBER#${otherContactId}` },
+    },
+    ConsistentRead: true,
+  });
+
+  it.effect(
+    "asks each list for its members between the lowest and the highest contact, keeping only the contacts asked about",
+    () =>
+      Effect.gen(function* () {
+        const table = scriptedTable({
+          query: [
+            Effect.succeed({
+              Items: [memberRow(listId, contactId), memberRow(listId, strangerId)],
+            }),
+            Effect.succeed({
+              Items: [memberRow(otherListId, contactId), memberRow(otherListId, otherContactId)],
+            }),
+          ],
+        });
+
+        const lists = yield* operationsFor(table).memberships(
+          [otherContactId, contactId],
+          [listId, otherListId],
+        );
+
+        expect(lists).toStrictEqual(
+          new Map([
+            [contactId, [listId, otherListId]],
+            [otherContactId, [otherListId]],
+          ]),
+        );
+        expect(table.queryRequests).toStrictEqual([between(listId), between(otherListId)]);
+      }),
+  );
+
+  it.effect("reads a list's range to its end, page after page", () =>
+    Effect.gen(function* () {
+      const lastKey = { pk: { S: `LIST#${listId}` }, sk: { S: `MEMBER#${contactId}` } };
+
+      const table = scriptedTable({
+        query: [
+          Effect.succeed({ Items: [memberRow(listId, contactId)], LastEvaluatedKey: lastKey }),
+          Effect.succeed({ Items: [memberRow(listId, otherContactId)] }),
+        ],
+      });
+
+      const lists = yield* operationsFor(table).memberships([contactId, otherContactId], [listId]);
+
+      expect(lists).toStrictEqual(
+        new Map([
+          [contactId, [listId]],
+          [otherContactId, [listId]],
+        ]),
+      );
+      expect(table.queryRequests[1]?.ExclusiveStartKey).toStrictEqual(lastKey);
+    }),
+  );
+
+  it.effect("answers no lists, and reads nothing, for no contacts", () =>
+    Effect.gen(function* () {
+      const table = scriptedTable({});
+
+      expect(yield* operationsFor(table).memberships([], [listId])).toStrictEqual(new Map());
+      expect(table.queryRequests).toStrictEqual([]);
+    }),
+  );
+});
+
 describe("deleteContact", () => {
   const email = "sam@example.com";
 

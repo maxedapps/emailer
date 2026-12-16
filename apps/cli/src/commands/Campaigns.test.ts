@@ -17,6 +17,10 @@ import {
 
 const create = ["campaigns", "create", "--list", listId, "--subject", "Release notes"] as const;
 
+const updatesList = "0195f0a0-1111-4222-8333-44444444a2b1";
+
+const customersList = "0195f0a0-1111-4222-8333-44444444a2b2";
+
 const member = (n: number): Schemas.Contact => ({
   id: `0195f0a0-1111-4222-8333-4444444c${String(n).padStart(4, "0")}`,
   email: `r${n}@example.com`,
@@ -166,6 +170,50 @@ describe("campaign content", () => {
     }),
   );
 
+  it.effect("creates a campaign that leaves out each --exclude-list", () =>
+    Effect.gen(function* () {
+      const service = fakeService();
+
+      yield* runCli(service, [
+        ...create,
+        "--text",
+        yield* tempFile("txt", textBody),
+        "--exclude-list",
+        updatesList,
+        "--exclude-list",
+        customersList,
+      ]);
+
+      expect(service.payloadsOf("campaigns.create")).toStrictEqual([
+        {
+          listId,
+          subject: "Release notes",
+          text: textBody,
+          excludeLists: [updatesList, customersList],
+        },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    ["more lists than a campaign takes", Array.from({ length: 6 }, (_, n) => member(n).id)],
+    ["a list that is no id", ["newsletter"]],
+  ] as const)("refuses --exclude-list with %s before any request", ([_label, lists]) =>
+    Effect.gen(function* () {
+      const service = fakeService();
+
+      const run = yield* runCli(service, [
+        ...create,
+        "--text",
+        yield* tempFile("txt", textBody),
+        ...lists.flatMap((list) => ["--exclude-list", list]),
+      ]);
+
+      expect(Exit.isFailure(run.exit)).toBe(true);
+      expect(service.received).toStrictEqual([]);
+    }),
+  );
+
   it.effect(
     "creates a campaign from --markdown with the rendered layout and a text body free of Markdown",
     () =>
@@ -258,6 +306,20 @@ describe("campaign content", () => {
           { text: textBody, html: null, filter: null },
         ]);
       }),
+  );
+
+  it.effect.each([
+    [["--exclude-list", updatesList], { excludeLists: [updatesList] }],
+    [["--clear-exclude-lists"], { excludeLists: null }],
+    [["--subject", "Fresh"], { subject: "Fresh" }],
+  ] as const)("updates a draft's excluded lists from %j", ([flags, change]) =>
+    Effect.gen(function* () {
+      const service = fakeService({ campaigns: [draft] });
+
+      yield* runCli(service, ["campaigns", "update", campaignId, ...flags]);
+
+      expect(service.payloadsOf("campaigns.update")).toStrictEqual([change]);
+    }),
   );
 
   it.effect(
@@ -429,6 +491,7 @@ describe("campaigns check", () => {
   ): Schemas.CheckPage => ({
     members: 2,
     filteredOut: 1,
+    excluded: 1,
     skipped: { unsubscribed: 1, suppressed: 0, bouncing: 0 },
     rendered: { default: 1 },
     findings,
@@ -476,6 +539,7 @@ describe("campaigns check", () => {
       expect(yield* parseJson(run.stdout)).toStrictEqual({
         members: 4,
         filteredOut: 2,
+        excluded: 2,
         skipped: { unsubscribed: 2, suppressed: 0, bouncing: 0 },
         rendered: { default: 2 },
         failures: [

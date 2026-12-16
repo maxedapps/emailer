@@ -335,6 +335,72 @@ export const membershipOperations = (
   });
 
   /**
+   * Which of `listIds` each contact is on, by contact, with no entry for a contact on none. Each list
+   * answers with strongly consistent range queries over its members from the lowest to the highest
+   * of `contactIds`, rather than one key per contact: a `Query` is charged per 4 KB it returns, a
+   * batch read per key asked, found or not. A page of `listMembers` is a narrow, contiguous id range,
+   * so a list much smaller than the campaign's answers it with about one read unit (ADR-0052). A list
+   * that is gone has no members, so it answers like a list nobody is on.
+   */
+  const memberships = Effect.fn("Storage.memberships")(function* (
+    contactIds: ReadonlyArray<string>,
+    listIds: ReadonlyArray<string>,
+  ) {
+    const wanted = new Set(contactIds);
+    const lists = new Map<string, Array<string>>();
+
+    if (wanted.size === 0) {
+      return lists;
+    }
+
+    const sorted = [...wanted].sort();
+
+    const membersOf = Effect.fnUntraced(function* (listId: string) {
+      const found: Array<string> = [];
+      let startKey: dynamodb.AttributeMap | undefined;
+
+      do {
+        const request = {
+          KeyConditionExpression: "pk = :pk AND sk BETWEEN :first AND :last",
+          ExpressionAttributeValues: {
+            ":pk": str(`LIST#${listId}`),
+            ":first": str(`MEMBER#${sorted[0]}`),
+            ":last": str(`MEMBER#${sorted.at(-1)}`),
+          },
+        };
+
+        const page = yield* runQuery(
+          "memberships",
+          "base-table",
+          startKey === undefined ? request : { ...request, ExclusiveStartKey: startKey },
+        );
+
+        for (const item of page.Items ?? []) {
+          const { contactId } = yield* readMember("memberships", item);
+
+          if (wanted.has(contactId)) {
+            found.push(contactId);
+          }
+        }
+
+        startKey = page.LastEvaluatedKey;
+      } while (startKey !== undefined);
+
+      return found;
+    });
+
+    const members = yield* Effect.forEach(listIds, membersOf, { concurrency: "unbounded" });
+
+    for (const [index, listId] of listIds.entries()) {
+      for (const contactId of members[index] ?? []) {
+        lists.set(contactId, [...(lists.get(contactId) ?? []), listId]);
+      }
+    }
+
+    return lists;
+  });
+
+  /**
    * Deletes a contact, its memberships and its address reservation. `META` goes **last**, which is
    * what makes a repeated `DELETE` resume: while it is still there the contact is discoverable, and
    * the moment it is gone `addMember`'s existence check refuses to add anything more.
@@ -566,5 +632,6 @@ export const membershipOperations = (
     deleteList,
     importContacts,
     listMembers,
+    memberships,
   } as const;
 };
